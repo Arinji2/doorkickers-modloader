@@ -51,8 +51,51 @@ void GuiLoadPost(DK2ML_Regs*, void*)
     Events_Dispatch(DK2ML_EVENT_GUI_LOADED, client, state, state);
 }
 
+// ImGui::Render, the frame tick, runs only once ImGui is initialized: 1.12 did it at startup, 1.13 only in dev mode.
+// The loader does it itself (not dev mode, which switches on the game's dev features). Init clears the frame flag, so
+// ImGui::Render starts with the next update's NewFrame, as the game's own late init (toggling dev mode) does.
+// ImGui_Init looks up the game's "editor" font and falls back to its first one, so it needs CFontManager loaded with
+// at least one font. Build 332BF417 (1.13, 2026-11-28) renders frames before that: called then, ImGui_Init crashed.
+bool g_imguiInitDone = false; // tried (or not needed)
+bool g_imguiInitWaited = false;
+
+int ClientRenderPre(DK2ML_Regs*, void*)
+{
+    if (g_imguiInitDone) {
+        return DK2ML_CALL_ORIGINAL;
+    }
+    if (*ev.imguiIsInit) {
+        g_imguiInitDone = true;
+        return DK2ML_CALL_ORIGINAL; // the game did it (1.12, or 1.13 in dev mode)
+    }
+    void* fonts = *ev.fontManager;
+    if (!fonts || Field<int32_t>(fonts, ev.fontList + ev.fontCount) <= 0) {
+        if (!g_imguiInitWaited) {
+            g_imguiInitWaited = true;
+            LogF("frame: waiting for the game's fonts before initializing ImGui");
+        }
+        return DK2ML_CALL_ORIGINAL; // next frame
+    }
+    g_imguiInitDone = true;
+    ev.imguiInit();
+    if (*ev.imguiIsInit) {
+        LogF("frame: the game didn't initialize ImGui (1.13 does only in dev mode): initialized it, so the frame tick, "
+             "the Modloader menu and plugins' ImGui windows work");
+    } else {
+        LogF("frame: the game didn't initialize ImGui and ImGui_Init didn't either: no frame tick (FRAME, tasks, the "
+             "Modloader menu)");
+    }
+    return DK2ML_CALL_ORIGINAL;
+}
+
+bool g_ticked = false;
+
 int FrameTickPre(DK2ML_Regs*, void*)
 {
+    if (!g_ticked) {
+        g_ticked = true;
+        LogF("frame: ticking");
+    }
     Menu_OnFrame();
 
     void* client = nullptr;
@@ -251,6 +294,11 @@ void GameHooks_Init()
     bool frame = ev.frame && GameHooks_Install(ev.imguiRender, FrameTickPre, nullptr, "the frame tick, ImGui::Render");
     if (!frame) {
         Events_SetTasksAvailable(false); // AddTask's tasks run from the frame tick
+    }
+    if (frame && !(ev.imguiInitAvailable &&
+                   GameHooks_Install(ev.clientRender, ClientRenderPre, nullptr, "GameClient::Render (ImGui init)"))) {
+        LogF("frame: can't make sure ImGui is initialized in this build (names above): if the game doesn't do it "
+             "itself, the frame tick never runs");
     }
     bool guiLoad = ev.guiLoaded && GameHooks_Install(ev.guiLoad, GuiLoadPre, GuiLoadPost, "GUIManager::Load");
     Menu_Init(frame && guiLoad);

@@ -64,11 +64,23 @@ struct EventNames {
     int32_t clientCamera; // the view camera, inside GameClient
     void* cameraSetDefaults; // resets the view camera on every map load
 
+    // ImGui::Render (so FRAME) runs only once ImGui is initialized. 1.12 initialized it at startup; 1.13
+    // does only in dev mode (Options::devMode), so the loader does it itself from GameClient::Render, which
+    // calls ImGui::Render. ImGui_Init reads the game's fonts, which some builds load only after the first
+    // frames: the loader waits for them.
+    void* clientRender; // GameClient::Render, every frame
+    void (*imguiInit)(); // ImGui_Init: no arguments; returns at once if already done
+    bool* imguiIsInit; // g_isInit
+    void** fontManager; // CFontManager::mInstance: NULL until the fonts load
+    int32_t fontList; // CFontManager::m_lFonts
+    int32_t fontCount; // List<IFont *>::m_elements
+
     // which events have their names
     bool frame;
     bool guiLoaded;
     bool state;
     bool mapLoaded;
+    bool imguiInitAvailable; // the six names above
 };
 
 // The GUI kit (DK2ML_API::Gui*, GuiKit.cpp).

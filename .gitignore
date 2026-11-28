@@ -42,3 +42,10 @@ re/
 /CLAUDE.md
 .claude/
 tests/CrashPlugin.cpp
+
+# symbol packs and symport output. Only the packs players need are tracked, in symbols/ (shipped in the player zip);
+# everything else symport writes stays local.
+*.dk2sym
+*.report.txt
+symbols/*
+!symbols/dk2ml-symbols-*.dk2sym

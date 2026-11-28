@@ -18,7 +18,7 @@ if (-not $exe) { throw 'clang-format.exe not found: install LLVM or the VS "C++ 
 $files = @(
     Get-ChildItem (Join-Path $root 'loader') -Recurse -Include *.cpp, *.h
     Get-Item (Join-Path $root 'include\dk2ml.h'), (Join-Path $root 'include\dk2ml.hpp')
-    Get-Item (Join-Path $root 'tools\SymTest.cpp')
+    Get-Item (Join-Path $root 'tools\SymTest.cpp'), (Join-Path $root 'tools\SymPort.cpp')
     Get-ChildItem (Join-Path $root 'tests') -Recurse -Include *.cpp
     Get-ChildItem (Join-Path $root 'template\src') -Include *.cpp -Recurse
     Get-Item (Join-Path $root 'docs\ExamplePlugin.cpp')

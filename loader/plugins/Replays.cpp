@@ -86,25 +86,33 @@ int Filter(DWORD code)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// No destructors in here (__try).
-bool CallSave(const Callbacks& fns, DK2ML_ReplayWriter* out)
+// No destructors in here (__try). t_callbackOwner: the callback's plugin, then the outer one.
+bool CallSave(const Callbacks& fns, HMODULE owner, DK2ML_ReplayWriter* out)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = owner;
+    bool ok = true;
     __try {
         fns.save(out, fns.user);
-        return true;
     } __except (Filter(GetExceptionCode())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
-bool CallLoad(const Callbacks& fns, const void* data, size_t size)
+bool CallLoad(const Callbacks& fns, HMODULE owner, const void* data, size_t size)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = owner;
+    bool ok = true;
     __try {
         fns.load(data, size, fns.user);
-        return true;
     } __except (Filter(GetExceptionCode())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 void ResetStackIfOverflowed()
@@ -650,7 +658,7 @@ std::vector<ReplaySection> Replays_Save()
 
         DK2ML_ReplayWriter writer{r.key.c_str(), {}, false};
         g_writer = &writer;
-        bool ok = CallSave(r.fns, &writer);
+        bool ok = CallSave(r.fns, r.owner, &writer);
         g_writer = nullptr;
         if (!ok) {
             Contain(r.owner, "replay data save callback");
@@ -683,7 +691,7 @@ void Replays_Load(const std::vector<ReplaySection>& sections)
         const ReplaySection* s = FindSection(sections, r.key);
         const void* data = s && !s->data.empty() ? s->data.data() : nullptr;
         size_t size = data ? s->data.size() : 0;
-        if (!CallLoad(r.fns, data, size)) {
+        if (!CallLoad(r.fns, r.owner, data, size)) {
             Contain(r.owner, "replay data load callback");
         }
     }

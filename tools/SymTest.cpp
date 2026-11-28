@@ -7,9 +7,12 @@
 // explorer: symtest.exe <game dir> --find <mask> | --types <mask> | --type <name> | --enum <name>
 //   functions/globals (decorated name per overload), type names, a type's layout, an enum's values
 // symtest.exe <game dir> --check-index [samples]: the loader's name index vs dbghelp's per-call answers
+// symtest.exe <game dir> --write-pack [file]: the PDB as a symbol pack (for symport, and builds without a PDB)
+// DK2ML_SYMBOLS=pack skips the PDB and reads the pack, as the loader does when the PDB is missing
 #include "../loader/Loader.h"
 #include "../loader/gui/GameUi.h"
 #include "../loader/gui/menubuttons/MenuButtonsXml.h"
+#include "../loader/core/SymbolPack.h"
 
 #include <cstdarg>
 #include <cstddef>
@@ -447,6 +450,10 @@ int CheckIndex(const std::string& arg)
         "GUI::Item::Hide", "GameClient::UpdateCamera", "GameGUI::IsAnyMenuOpened"};
 
     LogEchoToStdout(true);
+    if (Symbols_FromPack()) {
+        printf("index check: not applicable, the symbols come from a pack (the index is the pack's own)\n");
+        return 0;
+    }
     int mismatches = Symbols_CheckIndex(names, samples);
 
     if (mismatches == 0) {
@@ -455,6 +462,29 @@ int CheckIndex(const std::string& arg)
     }
     printf("index check: MISMATCHES, see above\n");
     return 1;
+}
+
+// The PDB's names, layouts and enums as a symbol pack, for the builds that ship without a PDB (symport carries it to
+// them). Default file: dk2ml-symbols-<id>.dk2sym in the game folder, where the loader looks.
+int WritePack(const std::wstring& gameDir, HMODULE exe, const wchar_t* out)
+{
+    GUID guid = {};
+    uint32_t age = 0;
+    uint32_t stamp = 0;
+    uint32_t sizeOfImage = 0;
+    if (!symbolpack::ImageIdentity(exe, &guid, &age, &stamp, &sizeOfImage)) {
+        printf("the exe has no CodeView record\n");
+        return 1;
+    }
+    std::wstring path = out ? out : gameDir + symbolpack::FileName(guid, age);
+
+    std::string summary;
+    if (!Symbols_WritePack(path, &summary)) {
+        printf("cannot write %ls: %s\n", path.c_str(), summary.c_str());
+        return 1;
+    }
+    printf("wrote %ls\n%s\n", path.c_str(), summary.c_str());
+    return 0;
 }
 
 int Explore(const std::wstring& command, const std::string& arg)
@@ -549,6 +579,12 @@ void CheckEvents()
 
     if (ev.cameraSetDefaults && Symbols_WarnIfShared(ev.cameraSetDefaults, "loader") > 1) {
         printf("events: Camera::SetDefaults is FOLDED with other functions, see above\n");
+    }
+    // the frame tick needs ImGui initialized; 1.13 does it only in dev mode, so the loader does it from here
+    printf("ImGui init (GameClient::Render, ImGui_Init, g_isInit, CFontManager fonts): %s\n",
+           OkOrMissing(ev.imguiInitAvailable));
+    if (ev.clientRender && Symbols_WarnIfShared(ev.clientRender, "loader") > 1) {
+        printf("ImGui init: GameClient::Render is FOLDED with other functions, see above\n");
     }
 }
 
@@ -725,6 +761,9 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
+    if (explore && wcscmp(argv[2], L"--write-pack") == 0) {
+        return WritePack(gameDir, exe, argc > 3 ? argv[3] : nullptr);
+    }
     if (explore) {
         return Explore(argv[2], argc > 3 ? Narrow(argv[3]) : std::string());
     }

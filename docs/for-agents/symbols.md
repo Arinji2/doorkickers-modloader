@@ -2,6 +2,8 @@
 
 Every game name a plugin uses comes from `DoorKickers2.pdb` and is checked with `symtest` first (R3).
 
+When a game build ships without its PDB, the names come from a symbol pack instead (`dk2ml-symbols-<id>.dk2sym` in the game folder; symtest and the loader log `symbols loaded from ...dk2sym`). The lookups and the explorer work the same. A pack ported to a newer build can lack names, fields and type sizes that symport couldn't place with evidence. They then report as missing, like a renamed function. Don't work around a missing name with a hardcoded offset (R2): report it, and the pack gets fixed ([troubleshooting.md](troubleshooting.md#a-game-update-without-its-pdb)).
+
 ## symtest explorer
 ```powershell
 tools\symtest.exe "<game folder>" --find  "<mask>"   # functions and globals

@@ -105,7 +105,7 @@ const void* Interfaces_Get(HMODULE caller, const char* name, uint32_t minVersion
 
     Exclusive lock;
     if (g_open) {
-        if (std::find(g_toldEarly.begin(), g_toldEarly.end(), caller) == g_toldEarly.end()) {
+        if (caller && std::find(g_toldEarly.begin(), g_toldEarly.end(), caller) == g_toldEarly.end()) {
             g_toldEarly.push_back(caller);
             LogF("%ls: GetInterface(\"%.63s\") during init returns NULL: look interfaces up from the PLUGINS_LOADED "
                  "event on",
@@ -119,7 +119,9 @@ const void* Interfaces_Get(HMODULE caller, const char* name, uint32_t minVersion
         return nullptr;
     }
 
-    bool newUser = caller != p->owner && std::find(p->users.begin(), p->users.end(), caller) == p->users.end();
+    // caller: nullptr if Callers.cpp couldn't name the plugin
+    bool newUser =
+        caller && caller != p->owner && std::find(p->users.begin(), p->users.end(), caller) == p->users.end();
     if (newUser) {
         p->users.push_back(caller);
     }

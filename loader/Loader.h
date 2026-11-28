@@ -38,6 +38,8 @@ std::vector<std::string> Symbols_NamesAt(void* address); // several: folded code
 // "Function+0x12"; never waits or allocates (crash report)
 bool Symbols_DescribeTry(uintptr_t address, char* out, size_t size);
 
+bool Symbols_FromPack(); // the names come from a symbol pack, not DoorKickers2.pdb
+
 // symtest --check-index: the index vs per-call dbghelp for `names` and `samples` per kind. Mismatches; -1: no index.
 int Symbols_CheckIndex(const std::vector<std::string>& names, size_t samples);
 
@@ -67,6 +69,10 @@ struct TypeMember {
 // GetFieldOffset's layout (ChooseType); otherCopies: other layouts in the PDB
 bool Symbols_DescribeType(const char* typeName, std::vector<TypeMember>* members, uint64_t* size, int* otherCopies);
 bool Symbols_EnumList(const char* enumType, std::vector<std::pair<std::string, int64_t>>* values);
+
+// symtest --write-pack: saves what the lookups above read from the PDB as a symbol pack (core/SymbolPack.h), for when
+// a game build ships without its PDB. summary: counts, or why it failed.
+bool Symbols_WritePack(const std::wstring& path, std::string* summary);
 
 // --- SafeHook.cpp + SafeHookEntry.asm ---
 // CreateSafeHook (after MH_Initialize); see the top of SafeHook.cpp.
@@ -249,6 +255,15 @@ void Plugins_LogSharedHooks(); // after startup: functions hooked by several mod
 bool Plugins_CrashOwner(uintptr_t address, char* out, size_t size);
 struct CrashText;
 void Plugins_CrashMods(CrashText* out);
+
+// --- Callers.cpp ---
+// Which plugin an API call is from. Its return address names it, unless the plugin tail-jumped into the API (the
+// address is then its caller's: the loader, for callbacks) or called through another DLL; then the plugin whose
+// callback this thread is running. No game access (eventstest).
+inline thread_local HMODULE t_callbackOwner = nullptr; // set around every call into a plugin
+void Callers_AddPlugin(HMODULE module); // before its DK2ML_PluginInit; never removed
+bool Callers_IsPlugin(HMODULE module);
+HMODULE Callers_Resolve(void* returnAddress); // nullptr: no plugin the loader loaded
 
 // --- Events.cpp ---
 // Subscribe, fed by GameHooks.cpp. No game access (eventstest).

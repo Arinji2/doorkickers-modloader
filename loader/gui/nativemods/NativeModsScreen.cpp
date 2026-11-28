@@ -184,17 +184,21 @@ void Show(void* item, bool visible)
     }
 }
 
-// No destructors in here (__try).
+// No destructors in here (__try). t_callbackOwner: the option's plugin, then the outer one.
 bool CallOnChange(OptionEntry* o)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = o->owner;
+    bool ok = true;
     __try {
         if (o->api.onChange) {
             o->api.onChange(&o->api, o->api.user);
         }
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 void RefreshStatus(int page);

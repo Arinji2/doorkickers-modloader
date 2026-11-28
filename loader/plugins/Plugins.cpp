@@ -292,6 +292,9 @@ std::vector<std::pair<HMODULE, std::string>> g_missing;
 
 void RecordMissing(HMODULE owner, std::string what)
 {
+    if (!owner) { // not a plugin's lookup
+        return;
+    }
     AcquireSRWLockExclusive(&g_missingLock);
     size_t count = 0;
     bool known = false;
@@ -330,6 +333,43 @@ std::string JoinNames(const std::vector<std::string>& names)
 }
 
 // --- API exposed to plugins ---
+//
+// Each entry names its plugin with Callers_Resolve(_ReturnAddress()) (Callers.cpp). Where the owner matters (hooks,
+// registrations, tasks, GUI callbacks, capture), a call it can't name is refused.
+
+HMODULE LoaderModule()
+{
+    return ModuleAt(reinterpret_cast<void*>(&ModuleAt));
+}
+
+// Not a plugin the loader loaded, nor inside one of a plugin's callbacks: e.g. a plugin thread's entry function that
+// tail-jumps into the API, or another DLL on its own thread. Logged once per call site.
+DK2ML_Status UnknownCaller(const char* what, void* returnAddress)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<void*> told; // never freed
+    AcquireSRWLockExclusive(&lock);
+    bool first = std::find(told.begin(), told.end(), returnAddress) == told.end();
+    if (first) {
+        told.push_back(returnAddress);
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (!first) {
+        return DK2ML_ERROR;
+    }
+
+    HMODULE module = ModuleAt(returnAddress);
+    const char* advice =
+        "not from a plugin's own code or one of its callbacks (call the API from the plugin DLL itself)";
+    if (module) {
+        auto offset = reinterpret_cast<uintptr_t>(returnAddress) - reinterpret_cast<uintptr_t>(module);
+        LogF("%s refused: called from %ls+0x%llX, %s", what, ModuleFileName(module).c_str(),
+             static_cast<unsigned long long>(offset), advice);
+    } else {
+        LogF("%s refused: called from %p (no module), %s", what, returnAddress, advice);
+    }
+    return DK2ML_ERROR;
+}
 
 constexpr size_t kMaxLookupName = 256; // bytes kept of a looked-up name
 
@@ -347,7 +387,7 @@ __declspec(noinline) void* Api_ResolveSymbol(const char* name)
 {
     void* address = Symbols_Resolve(name);
     if (!address) {
-        RecordMissing(ModuleAt(_ReturnAddress()), Name(name));
+        RecordMissing(Callers_Resolve(_ReturnAddress()), Name(name));
     }
     return address;
 }
@@ -356,7 +396,7 @@ __declspec(noinline) int32_t Api_GetFieldOffset(const char* typeName, const char
 {
     int32_t offset = Symbols_FieldOffset(typeName, fieldName);
     if (offset < 0) {
-        RecordMissing(ModuleAt(_ReturnAddress()), Name(typeName) + "::" + Name(fieldName));
+        RecordMissing(Callers_Resolve(_ReturnAddress()), Name(typeName) + "::" + Name(fieldName));
     }
     return offset;
 }
@@ -365,7 +405,7 @@ __declspec(noinline) uint32_t Api_GetTypeSize(const char* typeName)
 {
     uint32_t size = Symbols_TypeSize(typeName);
     if (!size) {
-        RecordMissing(ModuleAt(_ReturnAddress()), "type " + Name(typeName));
+        RecordMissing(Callers_Resolve(_ReturnAddress()), "type " + Name(typeName));
     }
     return size;
 }
@@ -383,7 +423,10 @@ DK2ML_Status SetHookEnabled(HMODULE owner, void* target, bool enable)
 
 __declspec(noinline) DK2ML_Status Api_EnableHook(void* target)
 {
-    HMODULE owner = ModuleAt(_ReturnAddress());
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("EnableHook", _ReturnAddress());
+    }
     if (IsSwitchedOff(owner)) {
         return Refused(owner, "EnableHook", target);
     }
@@ -392,13 +435,24 @@ __declspec(noinline) DK2ML_Status Api_EnableHook(void* target)
 
 __declspec(noinline) DK2ML_Status Api_DisableHook(void* target)
 {
-    return SetHookEnabled(ModuleAt(_ReturnAddress()), target, false);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("DisableHook", _ReturnAddress());
+    }
+    return SetHookEnabled(owner, target, false);
 }
 
 __declspec(noinline) void Api_Log(const char* fmt, ...)
 {
+    // the plugin; else the DLL that called (a plugin's helper on its own thread), but never the loader
+    HMODULE caller = Callers_Resolve(_ReturnAddress());
+    if (!caller) {
+        HMODULE direct = ModuleAt(_ReturnAddress());
+        caller = direct != LoaderModule() ? direct : nullptr;
+    }
+
     char prefix[MAX_PATH] = "plugin";
-    if (HMODULE caller = ModuleAt(_ReturnAddress())) {
+    if (caller) {
         char path[MAX_PATH];
         if (GetModuleFileNameA(caller, path, MAX_PATH)) {
             const char* base = strrchr(path, '\\');
@@ -429,13 +483,16 @@ __declspec(noinline) DK2ML_Status Api_GetEnumValue(const char* enumType, const c
     if (Symbols_EnumValue(enumType, name, out)) {
         return DK2ML_OK;
     }
-    RecordMissing(ModuleAt(_ReturnAddress()), Name(enumType) + "::" + Name(name));
+    RecordMissing(Callers_Resolve(_ReturnAddress()), Name(enumType) + "::" + Name(name));
     return DK2ML_ERROR;
 }
 
 __declspec(noinline) DK2ML_Status Api_CreateSafeHook(void* target, DK2ML_PreFn pre, DK2ML_PostFn post, void* user)
 {
-    HMODULE owner = ModuleAt(_ReturnAddress());
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("CreateSafeHook", _ReturnAddress());
+    }
     if (IsSwitchedOff(owner)) { // a new callback wouldn't be marked faulted, so it would run
         return Refused(owner, "CreateSafeHook", target);
     }
@@ -473,7 +530,11 @@ __declspec(noinline) const wchar_t* Api_GetConfigDir()
 {
     static SRWLOCK lock = SRWLOCK_INIT;
     static std::vector<std::pair<HMODULE, std::wstring>> dirs; // never freed
-    HMODULE caller = ModuleAt(_ReturnAddress());
+    HMODULE caller = Callers_Resolve(_ReturnAddress());
+    if (!caller) {
+        UnknownCaller("GetConfigDir", _ReturnAddress());
+        return L"";
+    }
 
     AcquireSRWLockExclusive(&lock);
     for (auto& [module, dir] : dirs) {
@@ -491,7 +552,10 @@ __declspec(noinline) const wchar_t* Api_GetConfigDir()
 
 __declspec(noinline) DK2ML_Status Api_AddOption(const DK2ML_Option* plugin)
 {
-    HMODULE owner = ModuleAt(_ReturnAddress());
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("AddOption", _ReturnAddress());
+    }
     if (!g_optionsOpen) {
         LogF("%ls: AddOption after DK2ML_PluginInit returned, ignored "
              "(options are shown from the start: add them in init)",
@@ -532,7 +596,11 @@ __declspec(noinline) DK2ML_Status Api_AddOption(const DK2ML_Option* plugin)
 
 __declspec(noinline) DK2ML_Status Api_Subscribe(DK2ML_EventType type, DK2ML_EventFn fn, void* user)
 {
-    return Events_Subscribe(ModuleAt(_ReturnAddress()), static_cast<int>(type), fn, user);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("Subscribe", _ReturnAddress());
+    }
+    return Events_Subscribe(owner, static_cast<int>(type), fn, user);
 }
 
 int64_t Api_GetGameState()
@@ -542,28 +610,45 @@ int64_t Api_GetGameState()
 
 __declspec(noinline) DK2ML_Status Api_PublishInterface(const char* name, uint32_t version, const void* table)
 {
-    return Interfaces_Publish(ModuleAt(_ReturnAddress()), name, version, table);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("PublishInterface", _ReturnAddress());
+    }
+    return Interfaces_Publish(owner, name, version, table);
 }
 
+// the caller only marks who uses the table: an unknown one still gets it
 __declspec(noinline) const void* Api_GetInterface(const char* name, uint32_t minVersion, uint32_t* versionOut)
 {
-    return Interfaces_Get(ModuleAt(_ReturnAddress()), name, minVersion, versionOut);
+    return Interfaces_Get(Callers_Resolve(_ReturnAddress()), name, minVersion, versionOut);
 }
 
 __declspec(noinline) DK2ML_Status Api_AddTask(DK2ML_TaskFn fn, void* user)
 {
-    return Events_AddTask(ModuleAt(_ReturnAddress()), fn, user);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("AddTask", _ReturnAddress());
+    }
+    return Events_AddTask(owner, fn, user);
 }
 
 // the GUI kit is in GuiKit.cpp; only GuiSetCallback needs the owner
 __declspec(noinline) DK2ML_Status Api_GuiSetCallback(void* item, int itemEvent, DK2ML_GuiCallbackFn fn, void* user)
 {
-    return Gui_SetCallback(ModuleAt(_ReturnAddress()), item, itemEvent, fn, user);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("GuiSetCallback", _ReturnAddress());
+    }
+    return Gui_SetCallback(owner, item, itemEvent, fn, user);
 }
 
 __declspec(noinline) DK2ML_Status Api_CaptureGameInput(int capture)
 {
-    return Gui_SetCapture(ModuleAt(_ReturnAddress()), capture != 0);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("CaptureGameInput", _ReturnAddress());
+    }
+    return Gui_SetCapture(owner, capture != 0);
 }
 
 int Api_IsGameMenuOpen()
@@ -573,12 +658,19 @@ int Api_IsGameMenuOpen()
 
 __declspec(noinline) DK2ML_Status Api_SubscribeGuiEvent(uint32_t guiEventId, DK2ML_EventFn fn, void* user)
 {
-    return Events_SubscribeGui(ModuleAt(_ReturnAddress()), guiEventId, fn, user);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("SubscribeGuiEvent", _ReturnAddress());
+    }
+    return Events_SubscribeGui(owner, guiEventId, fn, user);
 }
 
 __declspec(noinline) DK2ML_Status Api_AddMenuButton(const DK2ML_MenuButton* button)
 {
-    HMODULE owner = ModuleAt(_ReturnAddress());
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("AddMenuButton", _ReturnAddress());
+    }
     if (!g_optionsOpen) {
         LogF("%ls: AddMenuButton after DK2ML_PluginInit returned, ignored (add buttons in init)",
              ModuleFileName(owner).c_str());
@@ -589,12 +681,17 @@ __declspec(noinline) DK2ML_Status Api_AddMenuButton(const DK2ML_MenuButton* butt
 
 __declspec(noinline) DK2ML_Status Api_AddReplayData(const DK2ML_ReplayData* data)
 {
-    return Replays_Add(ModuleAt(_ReturnAddress()), data);
+    HMODULE owner = Callers_Resolve(_ReturnAddress());
+    if (!owner) {
+        return UnknownCaller("AddReplayData", _ReturnAddress());
+    }
+    return Replays_Add(owner, data);
 }
 
+// the caller only names it in log lines: out is checked against the running save
 __declspec(noinline) DK2ML_Status Api_ReplayWrite(DK2ML_ReplayWriter* out, const void* data, size_t size)
 {
-    return Replays_Write(ModuleAt(_ReturnAddress()), out, data, size);
+    return Replays_Write(Callers_Resolve(_ReturnAddress()), out, data, size);
 }
 
 int Api_IsReplaying()
@@ -679,14 +776,19 @@ std::vector<LoadedPlugin*> g_loaded;
 
 constexpr int kInitCrashed = INT_MIN;
 
-// No destructors in here (__try).
-int CallInit(DK2ML_PluginInitFn init, const DK2ML_PluginInfo* info, DWORD* code)
+// No destructors in here (__try). t_callbackOwner: the plugin, for API calls its init tail-jumps into.
+int CallInit(DK2ML_PluginInitFn init, HMODULE plugin, const DK2ML_PluginInfo* info, DWORD* code)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = plugin;
+    int result = kInitCrashed;
     __try {
-        return init(&g_api, info);
+        result = init(&g_api, info);
     } __except (*code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
-        return kInitCrashed;
+        result = kInitCrashed;
     }
+    t_callbackOwner = outer;
+    return result;
 }
 
 std::string InParentheses(const std::string& text)
@@ -711,13 +813,14 @@ ModStatus LoadPlugin(const Candidate& c, HMODULE* loaded)
         return ModStatus::LoadFailed;
     }
     *loaded = mod;
+    Callers_AddPlugin(mod); // its API calls are accepted from here on
 
     auto* p = new LoadedPlugin{c.path, c.path.substr(0, c.path.find_last_of(L'\\') + 1), c.modDir, {}};
     p->info = {p->path.c_str(), p->dir.c_str(), p->modDir.c_str()};
     g_loaded.push_back(p);
 
     DWORD code = 0;
-    int result = CallInit(init, &p->info, &code);
+    int result = CallInit(init, mod, &p->info, &code);
     std::vector<std::string> missing = MissingOf(mod);
     if (!missing.empty()) {
         const char* verdict = result == 0 ? " (fine if they're optional)" : ", probably why its init failed";

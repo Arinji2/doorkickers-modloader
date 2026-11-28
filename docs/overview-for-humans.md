@@ -12,6 +12,8 @@ First, the game imports `dbghelp.dll` at startup, so Windows loads our stub befo
 
 The game ships with its `DoorKickers2.pdb`, which is a gift. It means every function, global, struct field and enum value can be looked up by name. Nothing in the loader or in plugins hardcodes an address or an offset, so most game updates don't break anything. When an update does remove a name, the plugin that needs it fails to start cleanly, and its page in the game tells the player which names are missing.
 
+Unless the update forgets the PDB. v1.13 shipped with v1.12's, which doesn't match the new exe, so nothing could be looked up. For that case the loader reads a symbol pack, `dk2ml-symbols-<build>.dk2sym`, from the game folder: the same names, layouts and enums, saved to a file. `symtest --write-pack` makes one from the last build that had its PDB, and `symport` carries it to the new build by matching the code itself. Functions are matched through identical code, calls, vtables, strings and address order. Layouts come from how each class's own methods access their fields, and enum values from the game's name tables. Whatever symport can't place with evidence is left out, so a plugin that needs it fails cleanly instead of reading the wrong memory. The packs for the builds players run are committed in `symbols/` and ship in the release zip next to the two DLLs.
+
 ### Hooks
 The game is compiled with link-time code generation, and the compiler knows exactly which registers each function really uses. So callers keep values in registers that the normal x64 rules say a function may overwrite. A regular C++ detour overwrites them, and the caller quietly breaks. In Free Camera, a hook that did nothing except pass the call through baked a black shadow line into every map.
 
@@ -88,7 +90,7 @@ Everything lives in `loader/`:
 
 | Folder | What's in there |
 |---|---|
-| `core/` | startup (`DllMain.cpp`), the log, and the PDB lookups (`Symbols.cpp`) |
+| `core/` | startup (`DllMain.cpp`), the log, the PDB lookups (`Symbols.cpp`), and the same lookups from a symbol pack (`SymbolsPack.cpp`, format in `SymbolPack.h`) |
 | `proxy/` | the `dbghelp.dll` stub: loads the loader and forwards all 252 real dbghelp exports |
 | `hooks/` | safe hooks: the register-saving stubs and the callback chains |
 | `plugins/` | finding and loading plugins, the API table, events, interfaces, the loader's own game hooks |

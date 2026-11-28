@@ -1,9 +1,14 @@
 // loader/plugins/Events.cpp without the game: subscriptions only during init, order, crash containment per subscriber,
-// STATE_CHANGED only on a change, GUI events by id, AddTask; and loader/plugins/Interfaces.cpp.
+// STATE_CHANGED only on a change, GUI events by id, AddTask; loader/plugins/Interfaces.cpp; loader/plugins/Callers.cpp.
 #include "../loader/Loader.h"
+
+#include <intrin.h>
 
 #include <cstdio>
 #include <string>
+
+extern "C" void TailJumpCallback(); // TailJump.asm: jmp TailProbe
+extern "C" void TailProbe();
 
 namespace {
 
@@ -23,6 +28,8 @@ const HMODULE kC = reinterpret_cast<HMODULE>(0x30000);
 const HMODULE kD = reinterpret_cast<HMODULE>(0x40000);
 const HMODULE kE = reinterpret_cast<HMODULE>(0x50000);
 const HMODULE kF = reinterpret_cast<HMODULE>(0x60000);
+const HMODULE kG = reinterpret_cast<HMODULE>(0x70000); // a loaded plugin to Callers.cpp
+const HMODULE kH = reinterpret_cast<HMODULE>(0x80000); // a module that isn't one, like the loader itself
 
 // what the callbacks saw
 std::string g_calls;
@@ -32,6 +39,7 @@ int64_t g_old = 0;
 int64_t g_new = 0;
 void* g_client = nullptr;
 bool g_sizeOk = true;
+std::vector<std::pair<HMODULE, HMODULE>> g_probed; // per TailProbe call: Callers_Resolve's answer, t_callbackOwner
 
 void FrameA(const DK2ML_Event* e, void* user)
 {
@@ -156,6 +164,12 @@ void TestSubscriptions()
 
     Expect("WINDOW_RESIZED can be subscribed to",
            Events_Subscribe(kA, DK2ML_EVENT_WINDOW_RESIZED, Resized, nullptr) == DK2ML_OK);
+
+    // TestCallers: callbacks that tail-jump into the API
+    auto tailJump = reinterpret_cast<DK2ML_EventFn>(&TailJumpCallback);
+    Expect("GUI_LOADED can be subscribed to",
+           Events_Subscribe(kG, DK2ML_EVENT_GUI_LOADED, tailJump, nullptr) == DK2ML_OK &&
+               Events_Subscribe(kH, DK2ML_EVENT_GUI_LOADED, tailJump, nullptr) == DK2ML_OK);
 }
 
 // published during init, looked up only after
@@ -266,6 +280,33 @@ void TestGuiEvents(void* client)
     Expect("WINDOW_RESIZED carries the size", Calls() == "r" && g_width == 1920 && g_height == 1080 && g_sizeOk);
 }
 
+// Callers.cpp: an API call a callback tail-jumped into is its plugin's; a module that isn't a plugin is nobody
+void TestCallers(void* client)
+{
+    void* inThisExe = reinterpret_cast<void*>(&TailProbe);
+    Expect("no plugin loaded, no callback running: nobody", Callers_Resolve(inThisExe) == nullptr);
+
+    Callers_AddPlugin(kG);
+    Events_AddTask(kG, reinterpret_cast<DK2ML_TaskFn>(&TailJumpCallback), nullptr);
+    Events_RunTasks();
+    Expect("a task's tail jump into the API is its plugin's",
+           g_probed.size() == 1 && g_probed[0].first == kG && g_probed[0].second == kG);
+    Expect("and no callback runs after it", t_callbackOwner == nullptr);
+
+    g_probed.clear();
+    Events_Dispatch(DK2ML_EVENT_GUI_LOADED, client, 8, 8);
+    bool plugin = g_probed.size() == 2 && g_probed[0].first == kG && g_probed[0].second == kG;
+    bool notPlugin = g_probed.size() == 2 && g_probed[1].first == nullptr && g_probed[1].second == kH;
+    Expect("an event callback's tail jump is its plugin's", plugin);
+    Expect("a callback owner that isn't a loaded plugin is never named", notPlugin && t_callbackOwner == nullptr);
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    Callers_AddPlugin(exe);
+    t_callbackOwner = kG;
+    Expect("a return address in a plugin names it, whichever callback runs", Callers_Resolve(inThisExe) == exe);
+    t_callbackOwner = nullptr;
+}
+
 // queued from anywhere, run first in the next frame, in order, crash-contained
 void TestTasks(void* client)
 {
@@ -310,6 +351,12 @@ void TestTasks(void* client)
 
 } // namespace
 
+// The API entry a tail jump lands in: its return address is in the loader code that called the callback.
+extern "C" __declspec(noinline) void TailProbe()
+{
+    g_probed.push_back({Callers_Resolve(_ReturnAddress()), t_callbackOwner});
+}
+
 int main()
 {
     LogOpen(L"eventstest.log");
@@ -321,6 +368,7 @@ int main()
     TestInterfaces();
     TestFrames(client);
     TestGuiEvents(client);
+    TestCallers(client);
     TestTasks(client);
 
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);

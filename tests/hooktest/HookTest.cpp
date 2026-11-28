@@ -188,11 +188,13 @@ const HMODULE kOwnerB = reinterpret_cast<HMODULE>(0x50000);
 char g_order[16];
 int g_orderLen = 0;
 bool g_scratchOk = true;
+bool g_ownersOk = true; // t_callbackOwner is the running callback's plugin (Callers.cpp names API callers by it)
 
 int PreA(DK2ML_Regs* r, void*)
 {
     HT_Clobber();
     g_order[g_orderLen++] = 'a';
+    g_ownersOk &= t_callbackOwner == kOwnerA;
 
     if (r->scratch[0] != 0) {
         g_scratchOk = false; // every callback starts with its own, empty scratch
@@ -206,6 +208,7 @@ void PostA(DK2ML_Regs* r, void*)
 {
     HT_Clobber();
     g_order[g_orderLen++] = 'A';
+    g_ownersOk &= t_callbackOwner == kOwnerA;
     if (r->scratch[0] != 0xA) {
         g_scratchOk = false;
     }
@@ -216,6 +219,7 @@ int PreB(DK2ML_Regs* r, void*)
 {
     HT_Clobber();
     g_order[g_orderLen++] = 'b';
+    g_ownersOk &= t_callbackOwner == kOwnerB;
 
     if (r->scratch[0] != 0) {
         g_scratchOk = false;
@@ -229,6 +233,7 @@ void PostB(DK2ML_Regs* r, void*)
 {
     HT_Clobber();
     g_order[g_orderLen++] = 'B';
+    g_ownersOk &= t_callbackOwner == kOwnerB;
     if (r->scratch[0] != 0xB) {
         g_scratchOk = false;
     }
@@ -592,6 +597,7 @@ void TestChains(const HT_State& in)
             printf("  order %s, rax %llu, scratch %s\n", order.c_str(), out.rax, g_scratchOk ? "ok" : "mixed up");
         }
         Expect("chain: pre's in order, post's reversed, own scratch each", ok, n);
+        Expect("chain: each callback runs as its plugin, none after", g_ownersOk && t_callbackOwner == nullptr, 0);
 
         SafeHook_SetEnabled(&HT_RetRcx, kOwnerA, false);
         out = Run(&HT_RetRcx, rin);

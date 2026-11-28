@@ -57,25 +57,33 @@ int Filter(DWORD code)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// No destructors in here (__try).
+// No destructors in here (__try). t_callbackOwner: the callback's plugin, then the outer one.
 bool CallSubscriber(const Subscriber& s, const DK2ML_Event* event)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = s.owner;
+    bool ok = true;
     __try {
         s.fn(event, s.user);
-        return true;
     } __except (Filter(GetExceptionCode())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 bool CallTask(const Task& t)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = t.owner;
+    bool ok = true;
     __try {
         t.fn(t.user);
-        return true;
     } __except (Filter(GetExceptionCode())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 bool IsFaulted(HMODULE owner) // under g_tasksLock

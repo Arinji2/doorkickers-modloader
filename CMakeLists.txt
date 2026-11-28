@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(dk2ml VERSION 1.2.0 LANGUAGES C CXX ASM_MASM RC)
+project(dk2ml VERSION 2.0.0 LANGUAGES C CXX ASM_MASM RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,6 +40,9 @@ add_library(dk2ml SHARED
     loader/core/DllMain.cpp
     loader/core/Log.cpp
     loader/core/Symbols.cpp
+    # the same lookups from a symbol pack, for builds without their PDB
+    loader/core/SymbolsPack.cpp
+    loader/core/SymbolPack.cpp
     # System32's dbghelp, for the PDB lookups
     loader/proxy/RealDbgHelp.cpp
     # register-preserving hooks
@@ -47,6 +50,7 @@ add_library(dk2ml SHARED
     loader/hooks/SafeHookEntry.asm
     # plugins and the API
     loader/plugins/Plugins.cpp
+    loader/plugins/Callers.cpp
     loader/plugins/OptionCheck.cpp
     loader/plugins/Events.cpp
     loader/plugins/Interfaces.cpp
@@ -71,13 +75,20 @@ target_link_libraries(dk2ml PRIVATE minhook psapi shell32 ole32 user32 bcrypt)
 target_compile_definitions(dk2ml PRIVATE UNICODE _UNICODE)
 
 # PDB explorer and plugin dry run (shipped in the template zip's tools\)
-add_executable(symtest tools/SymTest.cpp loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp
+add_executable(symtest tools/SymTest.cpp loader/core/Symbols.cpp loader/core/SymbolsPack.cpp loader/core/SymbolPack.cpp
+    loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp
     loader/gui/GameUi.cpp loader/plugins/OptionCheck.cpp loader/plugins/Events.cpp loader/plugins/Interfaces.cpp
     loader/plugins/Replays.cpp loader/safety/Consent.cpp loader/gui/menubuttons/MenuButtonsXml.cpp
     loader/gui/nativemods/NativeModsScreenXml.cpp)
 target_include_directories(symtest PRIVATE include loader)
 target_link_libraries(symtest PRIVATE psapi bcrypt shell32 user32)
 target_compile_definitions(symtest PRIVATE UNICODE _UNICODE)
+
+# carries a symbol pack to a new game build that ships without its PDB (matches functions by code; hde64 decodes)
+add_executable(symport tools/SymPort.cpp loader/core/SymbolPack.cpp)
+target_include_directories(symport PRIVATE loader tools/third_party/minhook/src)
+target_link_libraries(symport PRIVATE minhook)
+target_compile_definitions(symport PRIVATE UNICODE _UNICODE)
 
 # safe hooks preserve every register
 add_executable(hooktest tests/hooktest/HookTest.cpp tests/hooktest/Harness.asm
@@ -119,8 +130,9 @@ target_link_libraries(template_plugin PRIVATE user32)
 add_executable(hpptest tests/HppTest.cpp)
 target_include_directories(hpptest PRIVATE include)
 
-# events (subscriptions, order, crash containment, state changes), tasks and interfaces, without the game
-add_executable(eventstest tests/EventsTest.cpp loader/plugins/Events.cpp loader/plugins/Interfaces.cpp loader/core/Log.cpp)
+# events (subscriptions, order, crash containment, state changes), tasks, interfaces and API callers, without the game
+add_executable(eventstest tests/EventsTest.cpp tests/TailJump.asm loader/plugins/Events.cpp loader/plugins/Interfaces.cpp
+    loader/plugins/Callers.cpp loader/core/Log.cpp)
 target_include_directories(eventstest PRIVATE include loader)
 target_compile_definitions(eventstest PRIVATE UNICODE _UNICODE)
 
@@ -129,6 +141,30 @@ target_compile_definitions(eventstest PRIVATE UNICODE _UNICODE)
 add_executable(replaystest tests/ReplaysTest.cpp loader/plugins/Replays.cpp loader/core/Log.cpp)
 target_include_directories(replaystest PRIVATE include loader)
 target_compile_definitions(replaystest PRIVATE UNICODE _UNICODE)
+
+# symbol packs (format, refusing damaged and foreign files) and the loader's lookups from one, without the game. /DEBUG
+# gives the test exe the CodeView record a pack is matched by.
+add_executable(symbolpacktest tests/SymbolPackTest.cpp loader/core/SymbolPack.cpp loader/core/SymbolsPack.cpp
+    loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
+target_include_directories(symbolpacktest PRIVATE include loader)
+target_link_libraries(symbolpacktest PRIVATE psapi)
+target_link_options(symbolpacktest PRIVATE /DEBUG)
+target_compile_definitions(symbolpacktest PRIVATE UNICODE _UNICODE)
+
+# symport without the game: two builds of a sample DLL (v2 inserts, changes and removes code, data and a member), a pack
+# from v1's PDB carried to v2 and checked against v2's exports. /DEBUG: the PDBs the pack and the identities come from.
+foreach(v 1 2)
+    add_library(sample_v${v} SHARED tests/symport/Sample.cpp)
+    target_compile_options(sample_v${v} PRIVATE /Z7) # type records in the PDB, as the game's has
+    target_link_options(sample_v${v} PRIVATE /DEBUG /OPT:REF /OPT:NOICF)
+endforeach()
+target_compile_definitions(sample_v2 PRIVATE SAMPLE_V2)
+add_executable(symporttest tests/SymportTest.cpp loader/core/SymbolPack.cpp loader/core/SymbolsPack.cpp
+    loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
+target_include_directories(symporttest PRIVATE include loader)
+target_link_libraries(symporttest PRIVATE psapi)
+target_compile_definitions(symporttest PRIVATE UNICODE _UNICODE)
+add_dependencies(symporttest symport sample_v1 sample_v2)
 
 # GUI callback thunks (crash containment, sharing, input capture) with fake actions
 add_executable(guitest tests/GuiTest.cpp loader/gui/GuiThunks.cpp loader/core/Log.cpp)
@@ -151,6 +187,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CrashPlugin.cpp)
 endif()
 
 # ctest --test-dir build runs these; symtest needs the game
-foreach(test hooktest consenttest screentest hpptest eventstest replaystest crashtest guitest)
+foreach(test hooktest consenttest screentest hpptest eventstest replaystest crashtest guitest symbolpacktest
+    symporttest)
     add_test(NAME ${test} COMMAND ${test} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endforeach()

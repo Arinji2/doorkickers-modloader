@@ -183,25 +183,34 @@ void ContainFault(SafeHookRecord* record, const Callback& c, const char* where)
     }
 }
 
-// No destructors in here (__try).
+// No destructors in here (__try). t_callbackOwner: the callback's plugin, then the outer one (a callback can call a
+// hooked function).
 bool CallPre(const Callback& c, DK2ML_Regs* regs, int* result)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = c.owner;
+    bool ok = true;
     __try {
         *result = c.pre(regs, c.user);
-        return true;
     } __except (FaultFilter(GetExceptionInformation())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 bool CallPost(const Callback& c, DK2ML_Regs* regs)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = c.owner;
+    bool ok = true;
     __try {
         c.post(regs, c.user);
-        return true;
     } __except (FaultFilter(GetExceptionInformation())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 bool Active(const Callback& c)

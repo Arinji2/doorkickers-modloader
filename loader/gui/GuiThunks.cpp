@@ -43,15 +43,19 @@ int Filter(DWORD code)
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// No destructors in here (__try).
+// No destructors in here (__try). t_callbackOwner: the callback's plugin, then the outer one.
 bool Call(const Entry* e, void* item, float x, float y)
 {
+    HMODULE outer = t_callbackOwner;
+    t_callbackOwner = e->owner;
+    bool ok = true;
     __try {
         e->fn(item, x, y, e->user);
-        return true;
     } __except (Filter(GetExceptionCode())) {
-        return false;
+        ok = false;
     }
+    t_callbackOwner = outer;
+    return ok;
 }
 
 bool IsFaulted(HMODULE owner)

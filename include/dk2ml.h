@@ -296,7 +296,12 @@ typedef struct DK2ML_ReplayData {
 /* Threading: AddOption, Subscribe, SubscribeGuiEvent, PublishInterface, AddMenuButton and AddReplayData only during
  * DK2ML_PluginInit. Create hooks there too; CreateSafeHook also works later, from any thread. EnableHook/DisableHook,
  * Log, the PDB lookups (ResolveSymbol, GetFieldOffset, GetTypeSize, GetEnumValue), GetInterface and AddTask: any
- * thread, any time. GUI kit, ReplayWrite and IsReplaying: main thread only. */
+ * thread, any time. GUI kit, ReplayWrite and IsReplaying: main thread only.
+ *
+ * Callers: the loader tells plugins apart by where a call comes from: the plugin DLL's code, or a callback the loader
+ * called (init, hooks, events, tasks, GUI and option callbacks), tail calls included. Anything else, e.g. another DLL
+ * on its own thread, is refused (logged) where the caller matters: hooks, registrations, tasks, GUI callbacks, input
+ * capture and GetConfigDir. */
 typedef struct DK2ML_API {
     uint32_t apiVersion; /* the loader's DK2ML_API_VERSION */
     uint32_t structSize; /* sizeof(DK2ML_API) of the loader */

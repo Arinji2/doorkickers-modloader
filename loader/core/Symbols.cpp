@@ -1,12 +1,17 @@
 // Functions, globals and layouts from DoorKickers2.pdb via System32's dbghelp. Never link dbghelp.lib: the game
-// folder's dbghelp.dll is the stub.
+// folder's dbghelp.dll is the stub. Without the build's PDB, the same lookups come from a symbol pack
+// (SymbolsPack.cpp); Symbols_WritePack makes one from the PDB.
 #include "Loader.h"
+#include "core/SymbolPack.h"
+#include "core/SymbolsInternal.h"
 
 #include <oaidl.h> // VARIANT, for TI_GET_VALUE
 #include <dbghelp.h>
 #include <psapi.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <share.h>
 #include <cctype>
 #include <map>
 #include <set>
@@ -14,7 +19,132 @@
 #include <unordered_map>
 #include <vector>
 
+// --- shared with SymbolsPack.cpp ---
+
+namespace symbols_detail {
+
+bool FirstReport(const std::string& key)
+{
+    static std::set<std::string> reported;
+    return reported.insert(key).second;
+}
+
+std::string Hex(uint64_t v)
+{
+    char buf[32];
+    snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+static bool SameCharIgnoringCase(char a, char b)
+{
+    return tolower(static_cast<unsigned char>(a)) == tolower(static_cast<unsigned char>(b));
+}
+
+bool WildcardMatch(const char* pattern, const char* text)
+{
+    const char* star = nullptr;
+    const char* resume = nullptr;
+    while (*text) {
+        if (*pattern == '*') {
+            star = pattern++;
+            resume = text;
+        } else if (*pattern == '?' || SameCharIgnoringCase(*pattern, *text)) {
+            ++pattern;
+            ++text;
+        } else if (star) {
+            pattern = star + 1;
+            text = ++resume;
+        } else {
+            return false;
+        }
+    }
+
+    while (*pattern == '*') {
+        ++pattern;
+    }
+    return *pattern == '\0';
+}
+
+std::string JoinNames(const std::vector<std::string>& names)
+{
+    std::string list;
+    for (size_t i = 0; i < names.size() && i < kMaxListedNames; ++i) {
+        list += (i ? ", " : "") + names[i];
+    }
+    if (names.size() > kMaxListedNames) {
+        list += ", ...";
+    }
+    return list;
+}
+
+void WarnOverloaded(const char* name, const std::vector<uint64_t>& addresses, uint64_t chosen)
+{
+    std::vector<std::string> hex;
+    for (uint64_t a : addresses) {
+        hex.push_back(Hex(a));
+    }
+    LogF(
+        "WARNING: %s is %zu different functions (overloads?): %s. ResolveSymbol returned %s, which isn't guaranteed to "
+        "be the one you mean: pass the decorated name (symtest --find shows it) to pick one.",
+        name, addresses.size(), JoinNames(hex).c_str(), Hex(chosen).c_str());
+}
+
+void WarnBitfield(const char* typeName, const char* fieldName, uint32_t position, uint64_t length, int32_t offset)
+{
+    LogF("WARNING: %s::%s is a bitfield: bits %lu-%llu of the storage at offset %d (%llu bits). GetFieldOffset "
+         "gives only that offset: shift and mask the value yourself.",
+         typeName, fieldName, static_cast<unsigned long>(position), position + length - 1, offset, length);
+}
+
+void WarnLayoutCopies(const char* typeName, const char* fieldName, int32_t offset, const std::string& others)
+{
+    LogF("WARNING: %s exists more than once in the PDB with different layouts that both fit this build: %s::%s is "
+         "at %d in the copy used, %s in the other(s). Check which one the game uses (symtest, in game).",
+         typeName, typeName, fieldName, offset, others.c_str());
+}
+
+void WarnSizeCopies(const char* typeName, uint64_t size, const std::string& others)
+{
+    LogF("WARNING: %s exists more than once in the PDB with different sizes that both fit this build: %llu in the "
+         "copy used, %s in the other(s)",
+         typeName, static_cast<unsigned long long>(size), others.c_str());
+}
+
+void WarnFolded(const char* who, uint64_t address, const std::vector<std::string>& names)
+{
+    LogF("WARNING (%s): %s is %zu functions the linker folded into one (identical code): %s. A hook on it runs "
+         "for every one of them; check the caller (e.g. rcx/this) in the callback.",
+         who ? who : "?", Hex(address).c_str(), names.size(), JoinNames(names).c_str());
+}
+
+} // namespace symbols_detail
+
+using namespace symbols_detail;
+
 namespace {
+
+// which backend answers: the PDB, or a pack when the build's PDB is missing
+bool g_fromPack = false;
+
+// DK2ML_TRACE_LOOKUPS=<file>: every name looked up, one per line (symport's list of names that must be right)
+FILE* g_trace = nullptr;
+SRWLOCK g_traceLock = SRWLOCK_INIT;
+
+void Trace(const char* kind, const char* a, const char* b = nullptr)
+{
+    if (!g_trace || !a) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_traceLock);
+    if (b) {
+        fprintf(g_trace, "%s\t%s\t%s\n", kind, a, b);
+    } else {
+        fprintf(g_trace, "%s\t%s\n", kind, a);
+    }
+    fflush(g_trace);
+    ReleaseSRWLockExclusive(&g_traceLock);
+}
 
 // Private pseudo handle: keeps our session apart from the game's dbghelp use (crash dumps).
 HANDLE const kSymHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0xD2D2D2D2));
@@ -40,7 +170,6 @@ constexpr DWORD kSymOptions =
 constexpr int kMaxTypeDepth = 16; // base-class recursion limit
 constexpr int kMaxTypeNameDepth = 8; // pointer/array levels spelled out in a type name
 constexpr int kDefiniteMismatch = 1 << 20; // LayoutMismatch for a 32-bit copy: above any overlap count
-constexpr size_t kMaxListedNames = 8; // per warning, then "..."
 
 // dbghelp is not thread safe
 SRWLOCK g_lock = SRWLOCK_INIT;
@@ -422,20 +551,6 @@ bool ChooseType(const char* typeName, ULONG* typeId, std::vector<ULONG>* equals 
     return true;
 }
 
-// warnings are logged once per key
-bool FirstReport(const std::string& key)
-{
-    static std::set<std::string> reported;
-    return reported.insert(key).second;
-}
-
-std::string Hex(uint64_t v)
-{
-    char buf[32];
-    snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(v));
-    return buf;
-}
-
 // --- function names by address and addresses by name ---
 //
 // Per-call dbghelp name queries are slow on this PDB (build 112): SymEnumSymbolsForAddr ~170 ms, SymEnumSymbols(name)
@@ -606,30 +721,13 @@ void WarnIfOverloaded(const char* name, DWORD64 chosen)
         return;
     }
     std::vector<DWORD64> addresses = AddressesOf(name);
-    if (addresses.size() < 2) {
-        return;
+    if (addresses.size() >= 2) {
+        WarnOverloaded(name, std::vector<uint64_t>(addresses.begin(), addresses.end()), chosen);
     }
-
-    std::string list;
-    for (size_t i = 0; i < addresses.size() && i < kMaxListedNames; ++i) {
-        list += (i ? ", " : "") + Hex(addresses[i]);
-    }
-    if (addresses.size() > kMaxListedNames) {
-        list += ", ...";
-    }
-
-    LogF(
-        "WARNING: %s is %zu different functions (overloads?): %s. ResolveSymbol returned %s, which isn't guaranteed to "
-        "be the one you mean: pass the decorated name (symtest --find shows it) to pick one.",
-        name, addresses.size(), list.c_str(), Hex(chosen).c_str());
 }
 
-} // namespace
-
-bool Symbols_Init(const std::wstring& gameDir, HMODULE exe)
+bool InitPdb(const std::wstring& gameDir, HMODULE exe)
 {
-    Lock lock;
-
     HMODULE dbghelp = RealDbghelp();
     if (!dbghelp) {
         LogF("cannot load System32\\dbghelp.dll");
@@ -695,14 +793,54 @@ bool Symbols_Init(const std::wstring& gameDir, HMODULE exe)
     }
 
     LogF("symbols loaded from %ls", info.LoadedPdbName);
-    g_ready = true;
     return true;
+}
+
+} // namespace
+
+// DK2ML_SYMBOLS=pack skips the PDB (testing a pack against the build it came from); =pdb never reads a pack.
+bool Symbols_Init(const std::wstring& gameDir, HMODULE exe)
+{
+    Lock lock;
+
+    wchar_t trace[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"DK2ML_TRACE_LOOKUPS", trace, MAX_PATH) && !g_trace) {
+        g_trace = _wfsopen(trace, L"a", _SH_DENYNO);
+    }
+
+    wchar_t force[16] = {};
+    GetEnvironmentVariableW(L"DK2ML_SYMBOLS", force, ARRAYSIZE(force));
+    bool packOnly = _wcsicmp(force, L"pack") == 0;
+    bool pdbOnly = _wcsicmp(force, L"pdb") == 0;
+
+    if (!packOnly && InitPdb(gameDir, exe)) {
+        g_ready = true;
+        return true;
+    }
+    if (packOnly) {
+        LogF("DK2ML_SYMBOLS=pack: not reading DoorKickers2.pdb");
+    }
+    if (!pdbOnly && PackSymbols_Init(gameDir, exe)) {
+        g_fromPack = true;
+        g_ready = true;
+        return true;
+    }
+    return false;
+}
+
+bool Symbols_FromPack()
+{
+    return g_ready && g_fromPack;
 }
 
 void* Symbols_Resolve(const char* name)
 {
     if (!g_ready || !name) {
         return nullptr;
+    }
+    Trace("symbol", name);
+    if (g_fromPack) {
+        return PackSymbols_Resolve(name);
     }
 
     Lock lock;
@@ -735,6 +873,10 @@ int32_t Symbols_FieldOffset(const char* typeName, const char* fieldName)
     if (!g_ready || !typeName || !fieldName) {
         return -1;
     }
+    Trace("field", typeName, fieldName);
+    if (g_fromPack) {
+        return PackSymbols_FieldOffset(typeName, fieldName);
+    }
 
     Lock lock;
     ULONG typeId = 0;
@@ -747,9 +889,7 @@ int32_t Symbols_FieldOffset(const char* typeName, const char* fieldName)
     Bitfield bits;
     int32_t offset = FindField(typeId, field, 0, &bits);
     if (bits.is && FirstReport(std::string("bitfield ") + typeName + "::" + fieldName)) {
-        LogF("WARNING: %s::%s is a bitfield: bits %lu-%llu of the storage at offset %d (%llu bits). GetFieldOffset "
-             "gives only that offset: shift and mask the value yourself.",
-             typeName, fieldName, bits.position, bits.position + bits.length - 1, offset, bits.length);
+        WarnBitfield(typeName, fieldName, bits.position, bits.length, offset);
     }
 
     // equally fitting copies must agree
@@ -761,9 +901,7 @@ int32_t Symbols_FieldOffset(const char* typeName, const char* fieldName)
         }
     }
     if (!others.empty() && FirstReport(std::string(typeName) + "::" + fieldName)) {
-        LogF("WARNING: %s exists more than once in the PDB with different layouts that both fit this build: %s::%s is "
-             "at %d in the copy used, %s in the other(s). Check which one the game uses (symtest, in game).",
-             typeName, typeName, fieldName, offset, others.c_str());
+        WarnLayoutCopies(typeName, fieldName, offset, others);
     }
     return offset;
 }
@@ -772,6 +910,10 @@ bool Symbols_EnumValue(const char* enumType, const char* name, int64_t* out)
 {
     if (!g_ready || !enumType || !name || !out) {
         return false;
+    }
+    Trace("enum", enumType, name);
+    if (g_fromPack) {
+        return PackSymbols_EnumValue(enumType, name, out);
     }
 
     Lock lock;
@@ -818,6 +960,10 @@ uint32_t Symbols_TypeSize(const char* typeName)
     if (!g_ready || !typeName) {
         return 0;
     }
+    Trace("size", typeName);
+    if (g_fromPack) {
+        return PackSymbols_TypeSize(typeName);
+    }
 
     Lock lock;
     ULONG typeId = 0;
@@ -835,9 +981,7 @@ uint32_t Symbols_TypeSize(const char* typeName)
         }
     }
     if (!others.empty() && FirstReport(typeName)) {
-        LogF("WARNING: %s exists more than once in the PDB with different sizes that both fit this build: %llu in the "
-             "copy used, %s in the other(s)",
-             typeName, static_cast<unsigned long long>(length), others.c_str());
+        WarnSizeCopies(typeName, length, others);
     }
     return static_cast<uint32_t>(length);
 }
@@ -848,23 +992,9 @@ int Symbols_WarnIfShared(void* address, const char* who)
         return 1;
     }
 
-    std::vector<std::string> names;
-    {
-        Lock lock;
-        names = NamesAt(reinterpret_cast<DWORD64>(address), false);
-    }
-
+    std::vector<std::string> names = Symbols_NamesAt(address);
     if (names.size() > 1) {
-        std::string list;
-        for (size_t i = 0; i < names.size() && i < kMaxListedNames; ++i) {
-            list += (i ? ", " : "") + names[i];
-        }
-        if (names.size() > kMaxListedNames) {
-            list += ", ...";
-        }
-        LogF("WARNING (%s): %s is %zu functions the linker folded into one (identical code): %s. A hook on it runs "
-             "for every one of them; check the caller (e.g. rcx/this) in the callback.",
-             who ? who : "?", Hex(reinterpret_cast<DWORD64>(address)).c_str(), names.size(), list.c_str());
+        WarnFolded(who, reinterpret_cast<uint64_t>(address), names);
     }
     return names.empty() ? 1 : static_cast<int>(names.size());
 }
@@ -874,6 +1004,9 @@ std::vector<std::string> Symbols_NamesAt(void* address)
     if (!g_ready || !address) {
         return {};
     }
+    if (g_fromPack) {
+        return PackSymbols_NamesAt(address);
+    }
 
     Lock lock;
     return NamesAt(reinterpret_cast<DWORD64>(address), false);
@@ -881,6 +1014,9 @@ std::vector<std::string> Symbols_NamesAt(void* address)
 
 bool Symbols_DescribeTry(uintptr_t address, char* out, size_t size)
 {
+    if (g_ready && g_fromPack) {
+        return PackSymbols_DescribeTry(address, out, size);
+    }
     if (!g_ready || !address || !pSymFromAddr || !size) {
         return false;
     }
@@ -913,6 +1049,10 @@ std::string Symbols_NameAt(void* address)
 int Symbols_CheckIndex(const std::vector<std::string>& names, size_t samples)
 {
     if (!g_ready) {
+        return -1;
+    }
+    if (g_fromPack) {
+        LogF("index check: the symbols come from a pack, there is no PDB to check the index against");
         return -1;
     }
 
@@ -1030,37 +1170,6 @@ int Symbols_CheckIndex(const std::vector<std::string>& names, size_t samples)
 // --- explorer (symtest --find / --types / --type / --enum) ---
 
 namespace {
-
-bool SameCharIgnoringCase(char a, char b)
-{
-    return tolower(static_cast<unsigned char>(a)) == tolower(static_cast<unsigned char>(b));
-}
-
-// '*' any run, '?' any one character; case-insensitive
-bool WildcardMatch(const char* pattern, const char* text)
-{
-    const char* star = nullptr;
-    const char* resume = nullptr;
-    while (*text) {
-        if (*pattern == '*') {
-            star = pattern++;
-            resume = text;
-        } else if (*pattern == '?' || SameCharIgnoringCase(*pattern, *text)) {
-            ++pattern;
-            ++text;
-        } else if (star) {
-            pattern = star + 1;
-            text = ++resume;
-        } else {
-            return false;
-        }
-    }
-
-    while (*pattern == '*') {
-        ++pattern;
-    }
-    return *pattern == '\0';
-}
 
 // BasicType values from DIA's cvconst.h
 std::string BasicTypeName(DWORD basicType, ULONG64 length)
@@ -1205,6 +1314,9 @@ bool DescribeMember(ULONG child, TypeMember* m)
 std::vector<FoundSymbol> Symbols_Find(const char* mask, size_t limit)
 {
     std::vector<FoundSymbol> found;
+    if (g_ready && g_fromPack && mask) {
+        return PackSymbols_Find(mask, limit);
+    }
     if (!g_ready || !mask || !pSymEnumSymbols) {
         return found;
     }
@@ -1280,6 +1392,9 @@ std::vector<std::string> Symbols_FindTypes(const char* mask)
     if (!g_ready || !mask) {
         return names;
     }
+    if (g_fromPack) {
+        return PackSymbols_FindTypes(mask);
+    }
 
     Lock lock;
     const TypeIndexData& index = TypeIndex();
@@ -1302,6 +1417,9 @@ bool Symbols_DescribeType(const char* typeName, std::vector<TypeMember>* members
     members->clear();
     if (!g_ready || !typeName) {
         return false;
+    }
+    if (g_fromPack) {
+        return PackSymbols_DescribeType(typeName, members, size, otherCopies);
     }
 
     Lock lock;
@@ -1348,6 +1466,9 @@ bool Symbols_EnumList(const char* enumType, std::vector<std::pair<std::string, i
     if (!g_ready || !enumType) {
         return false;
     }
+    if (g_fromPack) {
+        return PackSymbols_EnumList(enumType, values);
+    }
 
     Lock lock;
     ULONG typeId = 0;
@@ -1379,5 +1500,250 @@ bool Symbols_EnumList(const char* enumType, std::vector<std::pair<std::string, i
         }
         values->push_back({s, value});
     }
+    return true;
+}
+
+// --- symtest --write-pack: everything the pack backend answers from, read from the PDB ---
+
+namespace {
+
+int32_t AddPackType(ULONG typeId, symbolpack::Pack& pack, symbolpack::StringTable& str,
+                    std::unordered_map<ULONG, int32_t>& added, int depth)
+{
+    if (auto it = added.find(typeId); it != added.end()) {
+        return it->second;
+    }
+    if (depth > kMaxTypeDepth) {
+        return -1;
+    }
+
+    // the index first: base classes recurse
+    int32_t index = static_cast<int32_t>(pack.types.size());
+    added[typeId] = index;
+    pack.types.emplace_back();
+
+    symbolpack::Type t{};
+    WCHAR* name = nullptr;
+    if (TypeInfo(typeId, TI_GET_SYMNAME, &name) && name) {
+        t.name = str(Narrow(name));
+        LocalFree(name);
+    } else {
+        t.name = str("");
+    }
+    TypeInfo(typeId, TI_GET_LENGTH, &t.size);
+    t.status = symbolpack::FromPdb;
+
+    DWORD count = 0;
+    if (TypeInfo(typeId, TI_GET_CHILDRENCOUNT, &count) && count) {
+        std::vector<char> buf(sizeof(TI_FINDCHILDREN_PARAMS) + count * sizeof(ULONG));
+        auto* params = reinterpret_cast<TI_FINDCHILDREN_PARAMS*>(buf.data());
+        params->Count = count;
+        params->Start = 0;
+        if (TypeInfo(typeId, TI_FINDCHILDREN, params)) {
+            for (DWORD i = 0; i < count; ++i) {
+                ULONG child = params->ChildId[i];
+                TypeMember m{};
+                if (!DescribeMember(child, &m)) {
+                    continue;
+                }
+
+                DWORD tag = 0;
+                TypeInfo(child, TI_GET_SYMTAG, &tag);
+                symbolpack::Member pm{};
+                pm.name = str(m.name);
+                pm.type = str(m.type);
+                pm.offset = m.offset;
+                pm.size = m.size;
+                pm.bitfield = m.bitfield;
+                pm.bitPosition = m.bitPosition;
+                pm.bitLength = m.bitLength;
+                pm.baseType = -1;
+                if (tag == SymTagBaseClass) {
+                    pm.tag = symbolpack::Base;
+                    ULONG baseId = 0;
+                    if (TypeInfo(child, TI_GET_TYPEID, &baseId)) {
+                        pm.baseType = AddPackType(baseId, pack, str, added, depth + 1);
+                    }
+                } else if (tag == SymTagVTable) {
+                    pm.tag = symbolpack::VTable;
+                } else {
+                    pm.tag = symbolpack::Data;
+                }
+                t.members.push_back(pm);
+            }
+        }
+    }
+
+    pack.types[index] = std::move(t);
+    return index;
+}
+
+bool InImage(DWORD64 address)
+{
+    return address >= g_base && address - g_base <= 0xFFFFFFFFull;
+}
+
+} // namespace
+
+bool Symbols_WritePack(const std::wstring& path, std::string* summary)
+{
+    if (!g_ready || g_fromPack) {
+        *summary = g_ready ? "the symbols come from a pack: a pack is made from DoorKickers2.pdb" : "no symbols";
+        return false;
+    }
+    if (!pSymEnumSymbols || !pSymEnumTypes) {
+        *summary = "System32\\dbghelp.dll lacks SymEnumSymbols or SymEnumTypes";
+        return false;
+    }
+
+    Lock lock;
+    ULONGLONG started = GetTickCount64();
+    symbolpack::Pack pack;
+    symbolpack::StringTable str(pack);
+
+    if (!symbolpack::ImageIdentity(reinterpret_cast<const void*>(g_base), &pack.guid, &pack.age, &pack.timeDateStamp,
+                                   &pack.sizeOfImage)) {
+        *summary = "the exe has no CodeView record";
+        return false;
+    }
+    pack.source = "DoorKickers2.pdb " + symbolpack::IdentityString(pack.guid, pack.age);
+
+    // every function, global and public, in dbghelp's order (the name index and the explorer depend on it)
+    struct Context {
+        symbolpack::Pack* pack;
+        symbolpack::StringTable* str;
+    } context = {&pack, &str};
+
+    auto onSymbol = [](PSYMBOL_INFO sym, ULONG, PVOID user) -> BOOL {
+        auto* c = static_cast<Context*>(user);
+        symbolpack::Kind kind;
+        if (sym->Tag == SymTagFunction) {
+            kind = symbolpack::Function;
+        } else if (sym->Tag == SymTagPublicSymbol) {
+            kind = symbolpack::Public;
+        } else if (sym->Tag == SymTagData && !(sym->Flags & (SYMFLAG_LOCAL | SYMFLAG_PARAMETER | SYMFLAG_REGREL))) {
+            kind = symbolpack::Global;
+        } else {
+            return TRUE;
+        }
+        if (!InImage(sym->Address)) {
+            return TRUE;
+        }
+        uint32_t name = (*c->str)(std::string(sym->Name, strnlen(sym->Name, sym->NameLen)));
+        uint32_t size = kind == symbolpack::Function ? sym->Size : 0;
+        c->pack->symbols.push_back({name, static_cast<uint32_t>(sym->Address - g_base), size, kind, symbolpack::Exact});
+        return TRUE;
+    };
+    pSymEnumSymbols(kSymHandle, g_base, "*", onSymbol, &context);
+
+    // publics' decorated names, as NamesAt(decorated) sees them
+    std::vector<std::pair<std::string, uint32_t>> decorated;
+    auto onPublic = [](PSYMBOL_INFO sym, ULONG, PVOID user) -> BOOL {
+        auto* list = static_cast<std::vector<std::pair<std::string, uint32_t>>*>(user);
+        if (IsFunctionSymbol(sym) && InImage(sym->Address)) {
+            list->push_back({std::string(sym->Name, strnlen(sym->Name, sym->NameLen)),
+                             static_cast<uint32_t>(sym->Address - g_base)});
+        }
+        return TRUE;
+    };
+    pSymSetOptions((kSymOptions & ~SYMOPT_UNDNAME) | SYMOPT_PUBLICS_ONLY);
+    pSymEnumSymbols(kSymHandle, g_base, "*", onPublic, &decorated);
+    pSymSetOptions(kSymOptions);
+    for (const auto& [name, rva] : decorated) {
+        char plain[MAX_SYM_NAME] = {};
+        bool undecorated = !name.empty() && name[0] == '?' && pUnDecorateSymbolName &&
+                           pUnDecorateSymbolName(name.c_str(), plain, MAX_SYM_NAME, UNDNAME_NAME_ONLY);
+        pack.decorated.push_back({str(name), str(undecorated ? plain : ""), rva, symbolpack::Exact});
+    }
+
+    // SymFromName's pick for every plain name
+    std::set<uint32_t> picked;
+    for (const auto& s : pack.symbols) {
+        if (!picked.insert(s.name).second) {
+            continue;
+        }
+        alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + MAX_SYM_NAME] = {};
+        auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = MAX_SYM_NAME;
+        if (pSymFromName(kSymHandle, pack.str(s.name), sym) && InImage(sym->Address)) {
+            pack.picks.push_back({s.name, static_cast<uint32_t>(sym->Address - g_base)});
+        }
+    }
+
+    // every copy of every struct/class/union, and ChooseType's pick per name
+    std::unordered_map<ULONG, int32_t> added;
+    const TypeIndexData& index = TypeIndex();
+    for (const auto& [name, copies] : index.udts) {
+        for (ULONG copy : copies) {
+            AddPackType(copy, pack, str, added, 0);
+        }
+
+        ULONG chosen = 0;
+        std::vector<ULONG> equals;
+        if (!ChooseType(name.c_str(), &chosen, &equals)) {
+            continue;
+        }
+        int32_t chosenIndex = AddPackType(chosen, pack, str, added, 0);
+        if (chosenIndex < 0) {
+            continue;
+        }
+        symbolpack::TypeChoice choice{
+            str(name), static_cast<uint32_t>(chosenIndex), {}, static_cast<uint32_t>(copies.size())};
+        for (ULONG e : equals) {
+            int32_t i = AddPackType(e, pack, str, added, 0);
+            if (i >= 0) {
+                choice.equals.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        pack.choices.push_back(std::move(choice));
+    }
+
+    // enums: LookupType's pick per name
+    for (const auto& name : index.enums) {
+        pack.enumNames.push_back(str(name));
+        ULONG typeId = 0;
+        DWORD count = 0;
+        if (!LookupType(name.c_str(), &typeId) || !TypeInfo(typeId, TI_GET_CHILDRENCOUNT, &count) || !count) {
+            continue;
+        }
+        std::vector<char> buf(sizeof(TI_FINDCHILDREN_PARAMS) + count * sizeof(ULONG));
+        auto* params = reinterpret_cast<TI_FINDCHILDREN_PARAMS*>(buf.data());
+        params->Count = count;
+        params->Start = 0;
+        if (!TypeInfo(typeId, TI_FINDCHILDREN, params)) {
+            continue;
+        }
+
+        symbolpack::Enum e{str(name), {}};
+        for (DWORD i = 0; i < count; ++i) {
+            WCHAR* valueName = nullptr;
+            if (!TypeInfo(params->ChildId[i], TI_GET_SYMNAME, &valueName) || !valueName) {
+                continue;
+            }
+            std::string s = Narrow(valueName);
+            LocalFree(valueName);
+            int64_t value = 0;
+            VARIANT v = {};
+            if (TypeInfo(params->ChildId[i], TI_GET_VALUE, &v)) {
+                VariantInteger(v, &value);
+            }
+            e.values.push_back({str(s), value});
+        }
+        pack.enums.push_back(std::move(e));
+    }
+
+    std::string error;
+    if (!symbolpack::Write(pack, path, &error)) {
+        *summary = error;
+        return false;
+    }
+
+    char line[512];
+    snprintf(line, sizeof(line),
+             "%s: %zu symbols, %zu decorated names, %zu types (%zu names), %zu enums, %zu strings (%llu ms)",
+             pack.source.c_str(), pack.symbols.size(), pack.decorated.size(), pack.types.size(), pack.choices.size(),
+             pack.enums.size(), pack.strings.size(), static_cast<unsigned long long>(GetTickCount64() - started));
+    *summary = line;
     return true;
 }

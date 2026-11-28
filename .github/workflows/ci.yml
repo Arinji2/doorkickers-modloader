@@ -14,6 +14,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
+      # Game-derived material never goes in the repo (R25): PDBs, symbol packs, dumps, executables, big blobs.
+      # .gitignore covers them locally; this catches a forced add or an edited .gitignore.
+      - name: No game files tracked
+        shell: pwsh
+        run: .\tools\check-no-game-files.ps1
       - name: Build
         run: .\tools\build.ps1
       - name: Test

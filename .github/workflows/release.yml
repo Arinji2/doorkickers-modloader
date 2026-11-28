@@ -1,11 +1,12 @@
 # Builds, tests and publishes a loader release: Actions > Release > Run workflow, on the default branch.
 # Version: CMakeLists.txt's project(dk2ml VERSION ...); bump it first. Tags v<version> at the built commit; refuses a
 # version that already has a tag.
-#   dk2ml-loader-v<version>.zip              players: dk2ml.dll + dbghelp.dll (stub) + README.md + LICENSE +
-#                                            THIRD_PARTY_NOTICES.txt
+#   dk2ml-loader-v<version>.zip              players: dk2ml.dll + dbghelp.dll (stub) + the symbol packs in symbols\
+#                                            (dk2ml-symbols-<build>.dk2sym, for game builds without their PDB) +
+#                                            README.md + LICENSE + THIRD_PARTY_NOTICES.txt
 #   dk2ml-template-for-devs-v<version>.zip   modders: template/ at the root + dk2ml\, tools\, docs\, LICENSE (see the
 #                                            Package step)
-#   dk2ml-loader-v<version>.sha256.txt       hashes of both zips and the two DLLs, also in the release notes
+#   dk2ml-loader-v<version>.sha256.txt       hashes of both zips, the two DLLs and the packs, also in the release notes
 name: Release
 
 on:
@@ -13,7 +14,7 @@ on:
     inputs:
       game_version:
         description: Door Kickers 2 version this release is built for (shown in README.md and the notes)
-        default: '1.12'
+        default: '1.13'
         required: true
 
 permissions:
@@ -72,8 +73,12 @@ jobs:
               }
           }
 
-          # The loader zip (players): the two DLLs, the player guide, the licenses.
+          # The loader zip (players): the two DLLs, the symbol packs, the player guide, the licenses. A pack is what the
+          # loader reads when a game build ships without its DoorKickers2.pdb; it picks the one for the running exe.
           Copy-Item (Join-Path $build 'dk2ml.dll'), (Join-Path $build 'dbghelp.dll') $stage
+          $packs = @(Get-ChildItem (Join-Path $root 'symbols') -Filter 'dk2ml-symbols-*.dk2sym' -ErrorAction SilentlyContinue)
+          if ($packs) { Copy-Item $packs.FullName $stage }
+          "symbol packs: $($packs.Count) $(($packs | ForEach-Object Name) -join ', ')"
           # The player guide: README.md with the version on top. Relative links work only on GitHub, so they point at
           # the repo, except LICENSE (in the zip). UTF-8 without BOM: the README isn't ASCII, and PowerShell 5
           # defaults to ANSI.
@@ -117,14 +122,16 @@ jobs:
           Write-Zip $templateStage $templateZip
 
           # hashes, for the .sha256.txt and the release notes
-          $hashes = foreach ($f in @($zip, $templateZip, (Join-Path $stage 'dk2ml.dll'), (Join-Path $stage 'dbghelp.dll'))) {
+          $hashed = @($zip, $templateZip, (Join-Path $stage 'dk2ml.dll'), (Join-Path $stage 'dbghelp.dll')) +
+              @($packs | ForEach-Object { Join-Path $stage $_.Name })
+          $hashes = foreach ($f in $hashed) {
               '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), (Split-Path $f -Leaf)
           }
           Set-Content (Join-Path $dist "$name.sha256.txt") $hashes
           $notes = @(
               "Built for Door Kickers 2 $env:GAME_VERSION.",
               '',
-              "Install: copy ``dk2ml.dll`` and ``dbghelp.dll`` from ``$name.zip`` into the game folder (the one with DoorKickers2.exe).",
+              "Install: copy ``dk2ml.dll``, ``dbghelp.dll`` and the ``dk2ml-symbols-*.dk2sym`` file(s) from ``$name.zip`` into the game folder (the one with DoorKickers2.exe). The symbol pack lets the loader work on game builds that ship without their DoorKickers2.pdb (1.13 does).",
               '',
               "Modders: ``$templateName.zip`` is a plugin project, ready to build where you unzip it, with the headers, symtest.exe, disasm.ps1, docs and recipes (written for coding agents, readable by people) and a C example. Start with its README.md.",
               '',
