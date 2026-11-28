@@ -157,6 +157,36 @@ int wmain()
     Expect("member after the insertion moves (c 8 -> 12)", FieldOffset(p, "Widget", "c") == 12);
     Expect("size grows with the evidence at the end (12 -> 16)", TypeSize(p, "Widget") == 16);
 
+    // Gadget: v2 inserts 8 bytes after head; mid has evidence, tail (40 -> 48) is past its reach and dropped
+    Expect("member with evidence moves (Gadget::mid 4 -> 12)", FieldOffset(p, "Gadget", "mid") == 12);
+    Expect("member without evidence dropped (Gadget::tail)", FieldOffset(p, "Gadget", "tail") == -1);
+
+    // a fixes line brings a dropped member back at the hand-checked offset; one naming no member is reported ignored
+    std::wstring fixes = dir + L"symporttest.fixes.txt", fixedPack = dir + L"symporttest_v2fixed.dk2sym";
+    std::wstring fixedReport = dir + L"symporttest_fixed.report.txt";
+    if (FILE* f = _wfopen(fixes.c_str(), L"w")) {
+        fputs("Gadget\ttail\t48\nGadget\tbogus\t4\n", f);
+        fclose(f);
+    }
+    code = Run(L"\"" + dir + L"symport.exe\" \"" + v1 + L"\" \"" + oldPack + L"\" \"" + v2 + L"\" \"" + fixedPack +
+               L"\" --report \"" + fixedReport + L"\" --fixes \"" + fixes + L"\"");
+    symbolpack::Pack fixed;
+    bool fixedRead = code == 0 && symbolpack::Read(fixedPack, &fixed, &error);
+    Expect("fixes: dropped member restored (Gadget::tail at 48)",
+           fixedRead && FieldOffset(fixed, "Gadget", "tail") == 48);
+    Expect("fixes: other members unchanged (Gadget::mid at 12)",
+           fixedRead && FieldOffset(fixed, "Gadget", "mid") == 12);
+    std::string reportText;
+    if (FILE* f = _wfopen(fixedReport.c_str(), L"rb")) {
+        char buf[4096];
+        for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
+            reportText.append(buf, n);
+        }
+        fclose(f);
+    }
+    Expect("fixes: a line naming no member is reported ignored",
+           reportText.find("layout fix ignored (no member Gadget::bogus)") != std::string::npos);
+
     // a ported pack ported again: the provenance names the chain once ("... to build <v2> to build <v2>")
     std::wstring chainPack = dir + L"symporttest_v2b.dk2sym";
     code = Run(L"\"" + dir + L"symport.exe\" \"" + v2 + L"\" \"" + newPack + L"\" \"" + v2 + L"\" \"" + chainPack +
@@ -178,6 +208,8 @@ int wmain()
         DeleteFileW(oldPack.c_str());
         DeleteFileW(newPack.c_str());
         DeleteFileW(chainPack.c_str());
+        DeleteFileW(fixedPack.c_str());
+        DeleteFileW(fixes.c_str());
     }
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;

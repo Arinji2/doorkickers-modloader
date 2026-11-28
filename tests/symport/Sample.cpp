@@ -18,6 +18,38 @@ struct Widget {
     SAMPLE_NOINLINE void Bump(int by);
 };
 
+// v2 inserts two ints after head. Read and Set show mid moved (4 -> 12); no method of Gadget's touches tail, which
+// sits too far past mid for that evidence to reach (40 -> 48): the port drops it, and a fixes line brings it back
+struct Gadget {
+    int head;
+#ifdef SAMPLE_V2
+    int inserted[2];
+#endif
+    int mid;
+    int pad[8];
+    int tail;
+
+    SAMPLE_NOINLINE int Read() const;
+    SAMPLE_NOINLINE void Set(int v);
+};
+
+int Gadget::Read() const
+{
+    return head * 3 + mid * 5;
+}
+
+void Gadget::Set(int v)
+{
+    head = v;
+    mid = v * 2;
+}
+
+SAMPLE_EXPORT SAMPLE_NOINLINE int SampleGadget(Gadget* g, int v)
+{
+    g->Set(v);
+    return g->Read() + g->tail;
+}
+
 SAMPLE_EXPORT int g_sampleCounter = 1;
 #ifdef SAMPLE_V2
 SAMPLE_EXPORT int g_sampleInserted[16] = {7};

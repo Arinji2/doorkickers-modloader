@@ -7,7 +7,7 @@
 //             <new pack>.report.txt)
 //   --fixes: corrections checked by hand, one per line (tab-separated):
 //             rva <old rva> <new rva>         place a function or global the matcher could not
-//             <type> <field> <offset>         a member's new offset
+//             <type> <field> <offset>         a member's new offset (also brings back one the port dropped)
 //             <type> @size <bytes>            the type's new size
 //             <type> @shift <from> <delta>    members at offset >= from move by delta, and the size grows by delta
 //             verified <type> <field|@size>   checked by hand in both builds: the report says so (no change)
@@ -2608,6 +2608,7 @@ void Port::ApplyLayoutFixes()
         }
         std::vector<uint32_t> copies = c->second->equals;
         copies.insert(copies.begin(), c->second->chosen);
+        bool applied = false;
         for (uint32_t ti : copies) {
             symbolpack::Type& t = newPack.types[ti];
             bool changed = false;
@@ -2631,10 +2632,32 @@ void Port::ApplyLayoutFixes()
                         changed = true;
                     }
                 }
+                if (!changed) {
+                    // PortLayouts dropped it (no evidence): the hand-checked offset brings it back. newPack.types
+                    // started as a copy of oldPack.types, so the same index is the same copy, and the packs share
+                    // their strings.
+                    for (const auto& mem : oldPack.types[ti].members) {
+                        if (mem.tag == symbolpack::Data && oldPack.strings[mem.name] == cols[1]) {
+                            symbolpack::Member restored = mem;
+                            restored.offset = std::stoi(cols[2]);
+                            auto before = [](int32_t o, const symbolpack::Member& m) { return o < m.offset; };
+                            t.members.insert(
+                                std::upper_bound(t.members.begin(), t.members.end(), restored.offset, before),
+                                restored);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
             }
             if (changed) {
                 t.status = symbolpack::Changed;
+                applied = true;
             }
+        }
+        if (!applied) {
+            fixLog.push_back("layout fix ignored (no member " + cols[0] + "::" + cols[1] + ")");
+            continue;
         }
         std::string line = "layout fix: " + cols[0];
         for (size_t i = 1; i < cols.size(); ++i) {
