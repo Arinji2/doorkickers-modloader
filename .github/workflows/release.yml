@@ -1,7 +1,7 @@
 # Builds, tests and publishes a loader release: Actions > Release > Run workflow, on the default branch.
 # Version: CMakeLists.txt's project(dk2ml VERSION ...); bump it first. Tags v<version> at the built commit; refuses a
 # version that already has a tag.
-#   dk2ml-loader-v<version>.zip              players: dk2ml.dll + dbghelp.dll (stub) + the symbol packs in symbols\
+#   dk2ml-loader-v<version>.zip              players: dk2ml.dll + dbghelp.dll (stub) + the symbol packs in symbols\, if any
 #                                            (dk2ml-symbols-<build>.dk2sym, for game builds without their PDB) +
 #                                            README.md + LICENSE + THIRD_PARTY_NOTICES.txt
 #   dk2ml-template-for-devs-v<version>.zip   modders: template/ at the root + dk2ml\, tools\, docs\, LICENSE (see the
@@ -131,7 +131,11 @@ jobs:
           $notes = @(
               "Built for Door Kickers 2 $env:GAME_VERSION.",
               '',
-              "Install: copy ``dk2ml.dll``, ``dbghelp.dll`` and the ``dk2ml-symbols-*.dk2sym`` file(s) from ``$name.zip`` into the game folder (the one with DoorKickers2.exe). The symbol pack lets the loader work on game builds that ship without their DoorKickers2.pdb (1.13 does).",
+              $(if ($packs) {
+                  "Install: copy ``dk2ml.dll``, ``dbghelp.dll`` and the ``dk2ml-symbols-*.dk2sym`` file(s) from ``$name.zip`` into the game folder (the one with DoorKickers2.exe). The symbol pack lets the loader work on game builds that ship without their DoorKickers2.pdb."
+              } else {
+                  "Install: copy ``dk2ml.dll`` and ``dbghelp.dll`` from ``$name.zip`` into the game folder (the one with DoorKickers2.exe), and delete any ``dk2ml-symbols-*.dk2sym`` left there by an older release (this game build ships its DoorKickers2.pdb)."
+              }),
               '',
               "Modders: ``$templateName.zip`` is a plugin project, ready to build where you unzip it, with the headers, symtest.exe, disasm.ps1, docs and recipes (written for coding agents, readable by people) and a C example. Start with its README.md.",
               '',

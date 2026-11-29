@@ -1,6 +1,6 @@
 # Dev install: copies build\dk2ml.dll and the build\dbghelp.dll stub into the game folder, and the symbol packs in
-# symbols\ (the ones the release ships) for game builds that ship without their PDB. Plugins install from their
-# own repos; players copy both DLLs from the release zip.
+# symbols\ (the ones the release ships) for game builds that ship without their PDB, removing any other pack from the
+# game folder. Plugins install from their own repos; players copy both DLLs from the release zip.
 # Uninstall: .\tools\install.ps1 -Uninstall   (or delete dbghelp.dll, dk2ml.dll and dk2ml-symbols-*.dk2sym from the
 # game folder)
 param(
@@ -23,6 +23,9 @@ if ($built | Where-Object { -not (Test-Path $_) }) { throw 'Build first: .\tools
 
 Copy-Item $built $GameDir -Force
 $packs = @(Get-ChildItem (Join-Path $PSScriptRoot '..\symbols') -Filter 'dk2ml-symbols-*.dk2sym' -ErrorAction SilentlyContinue)
+# packs the release no longer ships (for builds Steam has replaced) only clutter the game folder
+Get-ChildItem $GameDir -Filter 'dk2ml-symbols-*.dk2sym' | Where-Object { $packs.Name -notcontains $_.Name } |
+    ForEach-Object { Remove-Item $_.FullName; Write-Host "Removed the stale symbol pack $($_.Name)." }
 if ($packs) {
     Copy-Item $packs.FullName $GameDir -Force
 }

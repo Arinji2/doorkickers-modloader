@@ -128,15 +128,16 @@ dk2ml::OnGuiEvent(api, GUI_GAME_CUSTOMIZE_OPENED.Get(), [](const DK2ML_Event* e,
 ```
 The game's `EventSystem::TriggerEvent` calls every listener, newest first, so no listener can stop the game's own
 handling. To block one (for example a BACK that should close your panel instead of the screen), safe-hook the game's
-handler, such as `GameGUI::Customize_OnEvent`, and skip it for that event.
+handler, such as `GameGUI::Deploy_OnEvent`, and skip it for that event. Some handlers are inlined in some builds
+(`GameGUI::Customize_OnEvent` is in 1.13): check with `--find "GameGUI::*_OnEvent"`.
 
 ## ImGui window
 The game links Dear ImGui and renders it every frame. Draw from a `DK2ML_EVENT_FRAME` callback, which runs inside
 ImGui's frame.
 - Resolve the functions by name: `ImGui::Begin`, `ImGui::End`, `ImGui::Checkbox`, `ImGui::Text`, and so on.
-- Some were inlined away and don't exist, among them `SetNextWindowPos`, `CollapsingHeader` and `PopID`. Check with `--find "ImGui::*"`, and use the underlying function: `ButtonEx` for `Button`, `SliderScalar` for `SliderFloat`, `SeparatorEx` for `Separator`.
+- Some were inlined away and don't exist, among them `SetNextWindowPos`, `CollapsingHeader` and `PopID`. Which ones changes between game builds, so check with `--find "ImGui::*"` and use the underlying function: `SliderScalar` for `SliderFloat`. Where a build has only one of a pair, bind both and use whichever resolved (`dk2ml::Optional`): 1.12 has `ButtonEx` and `SeparatorEx` but not `Button` and `Separator`, and 1.13 the other way round.
 - Bind flags by name. `ImGuiWindowFlags_` and the other flag enums are in the PDB (`--enum ImGuiWindowFlags_`), and their values change between ImGui versions (R2).
-- Match ImGui's types exactly (`struct ImVec2 { float x, y; };`), and pass by reference where the real signature does: `ButtonEx(const char*, const ImVec2&, int)` takes a pointer.
+- Match ImGui's types exactly (`struct ImVec2 { float x, y; };`), and pass by reference where the real signature does: `Button(const char*, const ImVec2&)` and `ButtonEx(const char*, const ImVec2&, int)` take a pointer. `Separator()` takes nothing; `SeparatorEx(int)` takes `ImGuiSeparatorFlags_Horizontal`.
 - Clicks on the window also reach the map. Capture input while ImGui uses it (`WantCaptureMouse` / `WantCaptureKeyboard`), not while the window is open: a capture blocks the whole map and HUD (R28, [api-map.md](api-map.md#imgui-window-input)).
 - The Modloader screen exists only on the main menu, so in-mission settings need a window like this, opened from an
   [Esc-menu button](#put-a-button-into-the-esc-menu). Free Camera has one.

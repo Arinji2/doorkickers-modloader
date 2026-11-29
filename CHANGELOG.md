@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.0.2] - 2026-11-28 (plugin API 3)
+- The latest 1.13 update (build `CD947A9444D341E7A687C031C50B70A4-3`, 2026-11-28 evening) ships its `DoorKickers2.pdb` again, so the loader reads every name from the game's own PDB. The release no longer includes a symbol pack: delete the old `dk2ml-symbols-332BF417E2BD472FA46492480FD58C44-1.dk2sym` from the game folder (the loader ignores it either way). If a future update ships without its PDB, the loader still falls back to a pack.
+- Docs (cookbook): 1.13 has `ImGui::Button` and `ImGui::Separator` but inlined `ButtonEx` and `SeparatorEx`, the reverse of 1.12. Bind both and use whichever exists. The example GUI handler to hook is now `GameGUI::Deploy_OnEvent`, because `Customize_OnEvent` is inlined in 1.13.
+
 ## [2.0.1] - 2026-11-28 (plugin API 3)
 - Added some symbols that were missed in the first pass. 
 
