@@ -377,41 +377,105 @@ bool Read(const std::wstring& path, Pack* pack, std::string* error)
     return true;
 }
 
-bool ImageIdentity(const void* imageBase, GUID* guid, uint32_t* age, uint32_t* timeDateStamp, uint32_t* sizeOfImage)
+namespace {
+
+// The RSDS blob of the image's CodeView debug entry; null if it has none.
+const unsigned char* CodeViewRecord(const void* imageBase, uint32_t* sizeOfImage, uint32_t* recordSize = nullptr)
 {
     auto* base = static_cast<const unsigned char*>(imageBase);
+    if (!base) {
+        return nullptr;
+    }
     auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return false;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        dos->e_lfanew > 0x10000) {
+        return nullptr;
     }
     auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return false;
+        return nullptr;
     }
-    *timeDateStamp = nt->FileHeader.TimeDateStamp;
     *sizeOfImage = nt->OptionalHeader.SizeOfImage;
 
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
     if (!dir.VirtualAddress || dir.Size < sizeof(IMAGE_DEBUG_DIRECTORY) ||
-        dir.VirtualAddress + dir.Size > *sizeOfImage) {
-        return false;
+        dir.VirtualAddress > *sizeOfImage || dir.Size > *sizeOfImage - dir.VirtualAddress) {
+        return nullptr;
     }
     auto* entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(base + dir.VirtualAddress);
     for (DWORD i = 0; i < dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY); ++i) {
         const IMAGE_DEBUG_DIRECTORY& e = entries[i];
         if (e.Type != IMAGE_DEBUG_TYPE_CODEVIEW || !e.AddressOfRawData || e.SizeOfData < 24 ||
-            e.AddressOfRawData + e.SizeOfData > *sizeOfImage) {
+            e.AddressOfRawData > *sizeOfImage || e.SizeOfData > *sizeOfImage - e.AddressOfRawData) {
             continue;
         }
         const unsigned char* cv = base + e.AddressOfRawData;
         if (memcmp(cv, "RSDS", 4) != 0) {
             continue;
         }
-        memcpy(guid, cv + 4, sizeof(GUID));
-        memcpy(age, cv + 20, sizeof(uint32_t));
-        return true;
+        if (recordSize) {
+            *recordSize = e.SizeOfData;
+        }
+        return cv;
     }
-    return false;
+    return nullptr;
+}
+
+} // namespace
+
+bool ImageIdentity(const void* imageBase, GUID* guid, uint32_t* age, uint32_t* timeDateStamp, uint32_t* sizeOfImage)
+{
+    uint32_t imageSize = 0;
+    const unsigned char* cv = CodeViewRecord(imageBase, &imageSize);
+    if (!cv) {
+        return false;
+    }
+
+    auto* base = static_cast<const unsigned char*>(imageBase);
+    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    *timeDateStamp = nt->FileHeader.TimeDateStamp;
+    *sizeOfImage = imageSize;
+    memcpy(guid, cv + 4, sizeof(GUID));
+    memcpy(age, cv + 20, sizeof(uint32_t));
+    return true;
+}
+
+bool ImagePdbPath(const void* imageBase, std::wstring* path)
+{
+    uint32_t imageSize = 0;
+    uint32_t recordSize = 0;
+    const unsigned char* cv = CodeViewRecord(imageBase, &imageSize, &recordSize);
+    if (!cv || recordSize <= 24) {
+        return false;
+    }
+
+    // RSDS, GUID (16), age (4), then a NUL-terminated path inside the debug entry.
+    const char* text = reinterpret_cast<const char*>(cv + 24);
+    size_t available = recordSize - 24;
+    size_t length = 0;
+    while (length < available && text[length] != '\0') {
+        ++length;
+    }
+    if (length == 0) {
+        return false;
+    }
+
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, static_cast<int>(length), nullptr, 0);
+    UINT codePage = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        codePage = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(codePage, flags, text, static_cast<int>(length), nullptr, 0);
+    }
+    if (n <= 0) {
+        return false;
+    }
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(codePage, flags, text, static_cast<int>(length), out.data(), n);
+    *path = std::move(out);
+    return true;
 }
 
 std::string IdentityString(const GUID& g, uint32_t age)

@@ -39,7 +39,7 @@ add_library(dk2ml SHARED
     # startup, log, PDB lookups
     loader/core/DllMain.cpp
     loader/core/Log.cpp
-    loader/core/Symbols.cpp
+    loader/core/Symbols.cpp loader/core/PdbReader.cpp
     # the same lookups from a symbol pack, for builds without their PDB
     loader/core/SymbolsPack.cpp
     loader/core/SymbolPack.cpp
@@ -75,7 +75,7 @@ target_link_libraries(dk2ml PRIVATE minhook psapi shell32 ole32 user32 bcrypt)
 target_compile_definitions(dk2ml PRIVATE UNICODE _UNICODE)
 
 # PDB explorer and plugin dry run (shipped in the template zip's tools\)
-add_executable(symtest tools/SymTest.cpp loader/core/Symbols.cpp loader/core/SymbolsPack.cpp loader/core/SymbolPack.cpp
+add_executable(symtest tools/SymTest.cpp loader/core/Symbols.cpp loader/core/PdbReader.cpp loader/core/SymbolsPack.cpp loader/core/SymbolPack.cpp
     loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp
     loader/gui/GameUi.cpp loader/plugins/OptionCheck.cpp loader/plugins/Events.cpp loader/plugins/Interfaces.cpp
     loader/plugins/Replays.cpp loader/safety/Consent.cpp loader/gui/menubuttons/MenuButtonsXml.cpp
@@ -145,11 +145,20 @@ target_compile_definitions(replaystest PRIVATE UNICODE _UNICODE)
 # symbol packs (format, refusing damaged and foreign files) and the loader's lookups from one, without the game. /DEBUG
 # gives the test exe the CodeView record a pack is matched by.
 add_executable(symbolpacktest tests/SymbolPackTest.cpp loader/core/SymbolPack.cpp loader/core/SymbolsPack.cpp
-    loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
+    loader/core/Symbols.cpp loader/core/PdbReader.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
 target_include_directories(symbolpacktest PRIVATE include loader)
 target_link_libraries(symbolpacktest PRIVATE psapi)
 target_link_options(symbolpacktest PRIVATE /DEBUG)
 target_compile_definitions(symbolpacktest PRIVATE UNICODE _UNICODE)
+
+# the native PDB reader on this exe's own PDB (again /DEBUG for the CodeView record); /Z7 puts the type records in it
+add_executable(pdbreadertest tests/PdbReaderTest.cpp loader/core/PdbReader.cpp loader/core/SymbolPack.cpp
+    loader/core/SymbolsPack.cpp loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
+target_include_directories(pdbreadertest PRIVATE include loader)
+target_link_libraries(pdbreadertest PRIVATE psapi)
+target_compile_options(pdbreadertest PRIVATE /Z7)
+target_link_options(pdbreadertest PRIVATE /DEBUG)
+target_compile_definitions(pdbreadertest PRIVATE UNICODE _UNICODE)
 
 # symport without the game: two builds of a sample DLL (v2 inserts, changes and removes code, data and a member), a pack
 # from v1's PDB carried to v2 and checked against v2's exports. /DEBUG: the PDBs the pack and the identities come from.
@@ -160,7 +169,7 @@ foreach(v 1 2)
 endforeach()
 target_compile_definitions(sample_v2 PRIVATE SAMPLE_V2)
 add_executable(symporttest tests/SymportTest.cpp loader/core/SymbolPack.cpp loader/core/SymbolsPack.cpp
-    loader/core/Symbols.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
+    loader/core/Symbols.cpp loader/core/PdbReader.cpp loader/core/Log.cpp loader/proxy/RealDbgHelp.cpp)
 target_include_directories(symporttest PRIVATE include loader)
 target_link_libraries(symporttest PRIVATE psapi)
 target_compile_definitions(symporttest PRIVATE UNICODE _UNICODE)
@@ -188,6 +197,6 @@ endif()
 
 # ctest --test-dir build runs these; symtest needs the game
 foreach(test hooktest consenttest screentest hpptest eventstest replaystest crashtest guitest symbolpacktest
-    symporttest)
+    pdbreadertest symporttest)
     add_test(NAME ${test} COMMAND ${test} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endforeach()

@@ -2,6 +2,7 @@
 // folder's dbghelp.dll is the stub. Without the build's PDB, the same lookups come from a symbol pack
 // (SymbolsPack.cpp); Symbols_WritePack makes one from the PDB.
 #include "Loader.h"
+#include "core/PdbReader.h"
 #include "core/SymbolPack.h"
 #include "core/SymbolsInternal.h"
 
@@ -124,8 +125,10 @@ using namespace symbols_detail;
 
 namespace {
 
-// which backend answers: the PDB, or a pack when the build's PDB is missing
+// which backend answers: the PDB, or a pack when the build's PDB is missing. A pack read from the PDB by the
+// native reader (InitNative) is exact, so Symbols_WritePack may write it back out; a pack file may be ported.
 bool g_fromPack = false;
+bool g_nativePdb = false;
 
 // DK2ML_TRACE_LOOKUPS=<file>: every name looked up, one per line (symport's list of names that must be right)
 FILE* g_trace = nullptr;
@@ -796,6 +799,26 @@ bool InitPdb(const std::wstring& gameDir, HMODULE exe)
     return true;
 }
 
+// The PDB read without dbghelp: Wine's type reader drops base classes, vtable pointers and some publics (msc.c
+// FIXMEs), so layouts and names would be wrong there. On Windows this is the fallback when dbghelp cannot load the PDB.
+bool InitNative(const std::wstring& gameDir, HMODULE exe)
+{
+    symbolpack::Pack pack;
+    std::wstring path;
+    std::string error;
+    if (!pdbreader::Load(gameDir, exe, &pack, &path, &error)) {
+        LogF("native PDB reader: %s", error.c_str());
+        return false;
+    }
+    if (!PackSymbols_InitFromPack(std::move(pack), exe)) {
+        return false;
+    }
+    g_fromPack = true;
+    g_nativePdb = true;
+    LogF("symbols loaded from %ls (native PDB reader, even where dbghelp's types are incomplete)", path.c_str());
+    return true;
+}
+
 } // namespace
 
 // DK2ML_SYMBOLS=pack skips the PDB (testing a pack against the build it came from); =pdb never reads a pack.
@@ -813,12 +836,37 @@ bool Symbols_Init(const std::wstring& gameDir, HMODULE exe)
     bool packOnly = _wcsicmp(force, L"pack") == 0;
     bool pdbOnly = _wcsicmp(force, L"pdb") == 0;
 
-    if (!packOnly && InitPdb(gameDir, exe)) {
-        g_ready = true;
-        return true;
+    bool wine = pdbreader::IsWine();
+    if (pdbOnly) {
+        // =pdb is the dbghelp baseline (tools/packcheck.ps1 compares it against a pack): neither the native reader
+        // nor a pack file is used.
+        if (InitPdb(gameDir, exe)) {
+            g_ready = true;
+            return true;
+        }
+        return false;
     }
     if (packOnly) {
         LogF("DK2ML_SYMBOLS=pack: not reading DoorKickers2.pdb");
+    } else {
+        // Wine's dbghelp reads the PDB but its types lose base classes and vtable pointers, so try the native reader
+        // first there. On Windows dbghelp stays the default, and the native reader is its fallback.
+        if (wine && InitNative(gameDir, exe)) {
+            g_ready = true;
+            return true;
+        }
+        if (InitPdb(gameDir, exe)) {
+            if (wine) {
+                LogF("WARNING: using Wine's dbghelp after the native PDB reader failed: inherited fields and vtable "
+                     "pointers may be missing");
+            }
+            g_ready = true;
+            return true;
+        }
+        if (!wine && InitNative(gameDir, exe)) {
+            g_ready = true;
+            return true;
+        }
     }
     if (!pdbOnly && PackSymbols_Init(gameDir, exe)) {
         g_fromPack = true;
@@ -1587,9 +1635,35 @@ bool InImage(DWORD64 address)
 
 bool Symbols_WritePack(const std::wstring& path, std::string* summary)
 {
-    if (!g_ready || g_fromPack) {
-        *summary = g_ready ? "the symbols come from a pack: a pack is made from DoorKickers2.pdb" : "no symbols";
+    if (!g_ready) {
+        *summary = "no symbols";
         return false;
+    }
+    if (g_fromPack && !g_nativePdb) {
+        *summary = "the symbols come from a pack: a pack is made from DoorKickers2.pdb";
+        return false;
+    }
+    if (g_nativePdb) {
+        // The native reader already built the pack from this exe's PDB (exact records), so write that pack out.
+        ULONGLONG started = GetTickCount64();
+        symbolpack::Pack pack;
+        if (!PackSymbols_CopyPack(&pack)) {
+            *summary = "no symbols";
+            return false;
+        }
+        std::string error;
+        if (!symbolpack::Write(pack, path, &error)) {
+            *summary = error;
+            return false;
+        }
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "%s: %zu symbols, %zu decorated names, %zu types (%zu names), %zu enums, %zu strings (%llu ms)",
+                 pack.source.c_str(), pack.symbols.size(), pack.decorated.size(), pack.types.size(),
+                 pack.choices.size(), pack.enums.size(), pack.strings.size(),
+                 static_cast<unsigned long long>(GetTickCount64() - started));
+        *summary = line;
+        return true;
     }
     if (!pSymEnumSymbols || !pSymEnumTypes) {
         *summary = "System32\\dbghelp.dll lacks SymEnumSymbols or SymEnumTypes";

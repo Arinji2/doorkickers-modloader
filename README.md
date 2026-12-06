@@ -5,7 +5,7 @@ dk2ml lets mods for *Door Kickers 2: Task Force North* ship DLLs, making much mo
 Door Kickers 2's built-in modding is limited. I've become slightly addicted to the game but found some aspects deeply annoying, and these couldn't be fixed without external code.
 
 ### How?
-The loader takes the place of `dbghelp.dll`, a DLL the game loads at startup, and forwards the game's own calls to the real one. It then connects mod DLLs to the game's code. Game functions, globals, struct fields and enums are found by name in the `DoorKickers2.pdb` the game ships with, so mods don't depend on addresses that move between game builds. When a game update ships without its matching PDB (1.13's first builds did), the loader reads the same names from a symbol pack, `dk2ml-symbols-<build>.dk2sym`, included in each release for the game builds it supports.
+The loader takes the place of `dbghelp.dll`, a DLL the game loads at startup, and forwards the game's own calls to the real one. It then connects mod DLLs to the game's code. Game functions, globals, struct fields and enums are found by name in the `DoorKickers2.pdb` the game ships with, so mods don't depend on addresses that move between game builds. When a game update ships without its matching PDB (1.13's first builds did), the loader reads the same names from a symbol pack, `dk2ml-symbols-<build>.dk2sym`, included in each release for the game builds it supports. On Linux (Steam Proton) the loader reads the PDB itself, because Wine's dbghelp loses some type information and would resolve wrong struct layouts.
 
 The loader changes nothing about how the game plays and modifies no game files. It hooks into relevant game functions in memory and passes them to mods as events.
 

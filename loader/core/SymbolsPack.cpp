@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 using namespace symbols_detail;
 
@@ -218,6 +219,43 @@ bool PackSymbols_Init(const std::wstring& dir, HMODULE exe)
              "its names may be wrong in this build.",
              matched, changed, copied);
     }
+    return true;
+}
+
+bool PackSymbols_InitFromPack(symbolpack::Pack&& pack, HMODULE exe)
+{
+    Reset();
+    GUID guid = {};
+    uint32_t age = 0;
+    uint32_t stamp = 0;
+    uint32_t sizeOfImage = 0;
+    if (!symbolpack::ImageIdentity(exe, &guid, &age, &stamp, &sizeOfImage)) {
+        LogF("the native PDB reader's pack cannot be used: the exe has no CodeView record");
+        return false;
+    }
+    if (memcmp(&pack.guid, &guid, sizeof(GUID)) != 0 || pack.age != age || pack.timeDateStamp != stamp ||
+        pack.sizeOfImage != sizeOfImage) {
+        LogF("the native PDB reader's pack describes another build (%s, stamp %08X), not this exe (stamp %08X): not "
+             "using it",
+             symbolpack::IdentityString(pack.guid, pack.age).c_str(), pack.timeDateStamp, stamp);
+        return false;
+    }
+
+    g_pack = std::move(pack);
+    g_base = reinterpret_cast<uintptr_t>(exe);
+    BuildIndexes();
+    LogF("symbols loaded from %s: %zu symbols, %zu types", g_pack.source.c_str(), g_pack.symbols.size(),
+         g_pack.choices.size());
+    return true;
+}
+
+bool PackSymbols_CopyPack(symbolpack::Pack* out)
+{
+    Lock lock;
+    if (g_pack.symbols.empty() && g_pack.types.empty()) {
+        return false;
+    }
+    *out = g_pack;
     return true;
 }
 

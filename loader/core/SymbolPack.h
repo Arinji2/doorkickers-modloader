@@ -126,6 +126,9 @@ bool Read(const std::wstring& path, Pack* pack, std::string* error);
 // The CodeView record of a PE image mapped as an image (the running exe, LoadLibraryEx). false if it has none.
 bool ImageIdentity(const void* imageBase, GUID* guid, uint32_t* age, uint32_t* timeDateStamp, uint32_t* sizeOfImage);
 
+// The PDB path stored in that CodeView record (the build machine's path; it may not exist here). false if none.
+bool ImagePdbPath(const void* imageBase, std::wstring* path);
+
 // "<GUID as 32 hex digits>-<age>", e.g. "123456789ABCDEF01122334455667708-2"
 std::string IdentityString(const GUID& guid, uint32_t age);
 

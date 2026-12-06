@@ -28,6 +28,15 @@ void WarnFolded(const char* who, uint64_t address, const std::vector<std::string
 // --- SymbolsPack.cpp: the same lookups from a pack ---
 // Loads <dir>\dk2ml-symbols-<exe's CodeView id>.dk2sym; logs why not. Not thread safe; the rest are.
 bool PackSymbols_Init(const std::wstring& dir, HMODULE exe);
+
+// Uses a pack already in memory (the native PDB reader's result) for this exe. Validates its identity first.
+// Not thread safe.
+namespace symbolpack {
+struct Pack;
+}
+bool PackSymbols_InitFromPack(symbolpack::Pack&& pack, HMODULE exe);
+// A copy of the pack in use (for Symbols_WritePack of a native-read PDB). false if no pack is loaded.
+bool PackSymbols_CopyPack(symbolpack::Pack* out);
 void* PackSymbols_Resolve(const char* name);
 int32_t PackSymbols_FieldOffset(const char* typeName, const char* fieldName);
 uint32_t PackSymbols_TypeSize(const char* typeName);
