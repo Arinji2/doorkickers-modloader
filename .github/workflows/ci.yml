@@ -4,9 +4,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -21,5 +21,17 @@ jobs:
         run: .\tools\check-no-game-files.ps1
       - name: Build
         run: .\tools\build.ps1
+      # The Windows binaries, for testing without a Windows machine (e.g. under Proton on Linux): download the
+      # artifact from the run page, then copy dk2ml.dll + dbghelp.dll into the game folder.
+      - name: Upload loader binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dk2ml-${{ github.sha }}
+          path: |
+            build/dk2ml.dll
+            build/dbghelp.dll
+            build/symtest.exe
+          if-no-files-found: error
+          retention-days: 14
       - name: Test
         run: ctest --test-dir build --output-on-failure
