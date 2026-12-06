@@ -419,6 +419,7 @@ constexpr uint16_t LF_ENUMERATE = 0x1502;
 
 constexpr uint16_t S_LDATA32 = 0x110c;
 constexpr uint16_t S_GDATA32 = 0x110d;
+constexpr uint16_t S_FILESTATIC = 0x1153;
 constexpr uint16_t S_PUB32 = 0x110e;
 constexpr uint16_t S_LPROC32 = 0x110f;
 constexpr uint16_t S_GPROC32 = 0x1110;
@@ -1692,9 +1693,9 @@ bool PdbReader::ParseSymbolRecord(uint16_t kind, const uint8_t* payload, size_t 
         return true;
     }
 
-    // Symbols_WritePack keeps only non-local data, so S_LDATA32 (file-scope statics) is skipped like dbghelp's
-    // SYMFLAG_LOCAL records are there.
-    if (kind == S_GDATA32) {
+    // File-scope statics included, as live dbghelp's SymFromName resolves them on Windows (plugins rely on this,
+    // e.g. Formations' preview renderer). Pack files from Symbols_WritePack still exclude them.
+    if (kind == S_GDATA32 || kind == S_LDATA32 || kind == S_FILESTATIC) {
         uint32_t type = 0, offset = 0;
         uint16_t segment = 0;
         if (!r.Get(&type) || !r.Get(&offset) || !r.Get(&segment)) {

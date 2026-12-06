@@ -67,6 +67,7 @@ int PdbTestDerived::Get() const
 }
 
 volatile int pdbtest_counter = 42;
+static int pdbtest_file_static = 7;
 volatile PdbTestColor pdbtest_color = PdbTestColor::Green;
 
 __declspec(dllexport) __declspec(noinline) int PdbTestAdd(int a, int b)
@@ -113,6 +114,8 @@ int wmain()
 
     Expect("resolve global", PackSymbols_Resolve("pdbtest_counter") ==
                                   reinterpret_cast<void*>(const_cast<int*>(&pdbtest_counter)));
+    Expect("resolve file-static global", PackSymbols_Resolve("pdbtest_file_static") ==
+                                              reinterpret_cast<void*>(&pdbtest_file_static));
 
     PdbTestDerived derived;
     derived.baseField = 7;
